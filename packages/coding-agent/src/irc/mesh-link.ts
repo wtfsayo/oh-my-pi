@@ -27,50 +27,9 @@ import {
 	type MeshUp,
 	type PeerAddress,
 } from "./mesh-protocol";
+import { WAKE_BUDGET, WAKE_WINDOW_MS, WakeBudget } from "./wake-budget";
 
-/** Wakes one remote instance may cause here per {@link WAKE_WINDOW_MS}; beyond it, sends are refused. */
-const WAKE_BUDGET = 20;
-const WAKE_WINDOW_MS = 10 * 60_000;
-
-/**
- * Per-peer wake budget. Bounds how long two instances can keep waking each
- * other unattended: ping-pong between models stops at the budget instead of
- * running forever. A person typing here attends the conversations this
- * instance took part in, so those peers' budgets start over.
- */
-export class WakeBudget {
-	readonly #wakes = new Map<number, number[]>();
-	/** When this instance last messaged each peer. */
-	readonly #sentTo = new Map<number, number>();
-
-	/** Count one message from `pid`; false once its budget for the window is spent. */
-	spend(pid: number, now = Date.now()): boolean {
-		const recent = (this.#wakes.get(pid) ?? []).filter(at => now - at < WAKE_WINDOW_MS);
-		if (recent.length >= WAKE_BUDGET) {
-			this.#wakes.set(pid, recent);
-			return false;
-		}
-		recent.push(now);
-		this.#wakes.set(pid, recent);
-		return true;
-	}
-
-	/** Record a message from this instance to `pid`. */
-	sent(pid: number, now = Date.now()): void {
-		this.#sentTo.set(pid, now);
-	}
-
-	/**
-	 * User input arrived here: reset the budgets of peers this instance messaged
-	 * within the window. A peer it never answered keeps its count.
-	 */
-	attended(now = Date.now()): void {
-		for (const [pid, at] of this.#sentTo) {
-			if (now - at < WAKE_WINDOW_MS) this.#wakes.delete(pid);
-			else this.#sentTo.delete(pid);
-		}
-	}
-}
+export * from "./wake-budget";
 
 const RECEIPT_TIMEOUT_MS = 40_000;
 const REJOIN_DELAY_MS = 1_000;
