@@ -7,6 +7,7 @@ import type {
 } from "../src/daemon/modules/federation";
 import {
 	formatFederationState,
+	peerRefusalLine,
 	runPairFlow,
 	type FederationCall,
 	type PairFlowUi,
@@ -438,6 +439,26 @@ describe("runPairFlow", () => {
 			},
 			{ text: "Found studio, but it is not in pairing mode.", hint: "Run omp federation pair on studio." },
 		]);
+	});
+});
+
+describe("peerRefusalLine", () => {
+	it("names the command that lifts a peer's message or waking refusal", () => {
+		expect(peerRefusalLine("studio", "macro", "federation_rejected: Message ACL is disabled for this peer")).toBe(
+			"studio has messages with this machine turned off. Allow them on studio with omp federation acl macro --message.",
+		);
+		expect(peerRefusalLine("studio", "macro", "federation_rejected: Revive ACL is disabled for this peer")).toBe(
+			"studio does not let this machine wake its agents. Allow it on studio with omp federation acl macro --revive.",
+		);
+	});
+
+	it("passes on any other refusal as the peer worded it, and local errors unchanged", () => {
+		expect(peerRefusalLine("studio", "macro", "federation_rejected: Message replay detected")).toBe(
+			"studio refused the request: Message replay detected",
+		);
+		expect(peerRefusalLine("studio", "macro", "Federation connection timed out")).toBe(
+			"Federation connection timed out",
+		);
 	});
 });
 

@@ -133,6 +133,33 @@ export function unpairedLine(peer: string): string {
 	return `Unpaired ${peer}.`;
 }
 
+export function messagesOffLine(peer: string, alias: string): string {
+	return `Messages with ${peer} are off here. Run omp federation acl ${alias} --message.`;
+}
+
+export function wakingOffLine(peer: string, alias: string): string {
+	return `Waking agents on ${peer} is off here. Run omp federation acl ${alias} --revive.`;
+}
+
+const REMOTE_REFUSAL = "federation_rejected: ";
+
+/**
+ * One line for a request a paired machine refused; `self` is how that machine names this one.
+ * The two access refusals are fixed wire strings the service allowlists, so they can name the
+ * command that lifts them; anything else is passed on as the peer worded it.
+ */
+export function peerRefusalLine(peer: string, self: string, message: string): string {
+	if (!message.startsWith(REMOTE_REFUSAL)) return message;
+	const reason = message.slice(REMOTE_REFUSAL.length);
+	if (reason === "Message ACL is disabled for this peer") {
+		return `${peer} has messages with this machine turned off. Allow them on ${peer} with omp federation acl ${self} --message.`;
+	}
+	if (reason === "Revive ACL is disabled for this peer") {
+		return `${peer} does not let this machine wake its agents. Allow it on ${peer} with omp federation acl ${self} --revive.`;
+	}
+	return `${peer} refused the request: ${reason}`;
+}
+
 export function unknownMachineLine(selector: string, statusCommand: string): string {
 	return `No paired machine named ${selector}. Run ${statusCommand} to see paired machines.`;
 }

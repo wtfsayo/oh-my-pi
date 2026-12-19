@@ -2,6 +2,7 @@
  * Manage cross-machine OMP federation through the shared per-user daemon.
  */
 import { createInterface, type Interface } from "node:readline/promises";
+import { errorMessage } from "@oh-my-pi/pi-utils";
 import { Args, CliUsageError, Command, Flags, renderCommandHelp } from "@oh-my-pi/pi-utils/cli";
 import { federationHelp as commandHelp } from "../cli/command-help";
 import { daemonClient } from "../daemon/client";
@@ -23,11 +24,14 @@ import {
 	findPairedMachine,
 	formatFederationState,
 	MACHINE_NUMBER,
+	messagesOffLine,
 	PAIR_NEEDS_TERMINAL,
 	type PairFlowUi,
+	peerRefusalLine,
 	runPairFlow,
 	unknownMachineLine,
 	unpairedLine,
+	wakingOffLine,
 } from "./federation-pair-flow";
 
 const PAIR_COMMAND = "omp federation pair";
@@ -305,8 +309,27 @@ export default class Federation extends Command {
 		}
 
 		const client = await daemonClient();
-		const call: FederationCall = <T>(method: string, params?: Record<string, unknown>) =>
-			client.call<T>(FEDERATION_MODULE_KIND, method, params);
+		// A refusal from the daemon is for the operator to read: one line, no stack trace.
+		const call: FederationCall = async <T>(method: string, params?: Record<string, unknown>): Promise<T> => {
+			try {
+				return await client.call<T>(FEDERATION_MODULE_KIND, method, params);
+			} catch (error) {
+				throw new CliUsageError(errorMessage(error));
+			}
+		};
+		let self = "this-machine";
+		/** A request another machine answers; its refusal names the command that lifts it. */
+		const askPeer = async <T>(
+			peer: FederationMachineSummary,
+			method: string,
+			params: Record<string, unknown>,
+		): Promise<T> => {
+			try {
+				return await client.call<T>(FEDERATION_MODULE_KIND, method, params);
+			} catch (error) {
+				throw new CliUsageError(peerRefusalLine(peer.displayName, self, errorMessage(error)));
+			}
+		};
 		const writeState = (status: FederationStatusSnapshot): void => {
 			if (flags.json) writeJson(status);
 			else process.stdout.write(`${formatFederationState(status, { pairCommand: PAIR_COMMAND }).join("\n")}\n`);
@@ -317,6 +340,7 @@ export default class Federation extends Command {
 			if (status.state === "off") {
 				throw new CliUsageError(`Federation is off. Run ${PAIR_COMMAND} to connect another machine.`);
 			}
+			if (status.local) self = status.local.alias;
 			return status;
 		};
 		/** The paired machine the action names, resolved here so an unknown name is a usage error. */
@@ -418,7 +442,8 @@ export default class Federation extends Command {
 			}
 			case "send": {
 				const peer = await machine();
-				const receipt = await call<AgentMessageReceipt>("send", {
+				if (!peer.messaging) throw new CliUsageError(messagesOffLine(peer.displayName, peer.alias));
+				const receipt = await askPeer<AgentMessageReceipt>(peer, "send", {
 					peer: peer.machineUuid,
 					body: args.extra,
 					...(flags.to ? { to: flags.to } : {}),
@@ -441,7 +466,8 @@ export default class Federation extends Command {
 							.map(part => part.trim())
 							.filter(Boolean)
 					: undefined;
-				const result = await call<AgentReadResult>("read", {
+				if (!peer.messaging) throw new CliUsageError(messagesOffLine(peer.displayName, peer.alias));
+				const result = await askPeer<AgentReadResult>(peer, "read", {
 					peer: peer.machineUuid,
 					target,
 					...(segments?.length ? { segments } : {}),
@@ -453,7 +479,8 @@ export default class Federation extends Command {
 			case "revive": {
 				const peer = await machine();
 				const target = args.extra ?? flags.to ?? "main";
-				const receipt = await call<AgentReviveReceipt>("revive", {
+				if (!peer.revive) throw new CliUsageError(wakingOffLine(peer.displayName, peer.alias));
+				const receipt = await askPeer<AgentReviveReceipt>(peer, "revive", {
 					peer: peer.machineUuid,
 					target,
 					...(flags.from ? { from: flags.from } : {}),
