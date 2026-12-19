@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { withFileLock } from "@oh-my-pi/pi-utils";
 import {
+	defaultVaultNameForStateDir,
 	loadOrCreateIdentity,
 	publicIdentity,
 	signEnvelope,
@@ -382,5 +383,16 @@ describe("federation peer store", () => {
 				role: "initiator",
 			}),
 		).rejects.toThrow("Pairing replay cache is full");
+	});
+
+	it("scopes default OS vault names per state directory so parallel installs do not collide", async () => {
+		const dirA = await temporaryDirectory();
+		const dirB = await temporaryDirectory();
+		const nameA1 = await defaultVaultNameForStateDir(dirA);
+		const nameA2 = await defaultVaultNameForStateDir(dirA);
+		const nameB = await defaultVaultNameForStateDir(dirB);
+		expect(nameA1).toBe(nameA2);
+		expect(nameA1).not.toBe(nameB);
+		expect(nameA1).toStartWith("federation-identity-v1:");
 	});
 });

@@ -358,4 +358,33 @@ describe("Daemon agents <-> federation bridge", () => {
 		expect(await handler.locate(parseInternalUrl("agent://52214@studio/Scout"), ctx)).toBeNull();
 		expect(await handler.locate(parseInternalUrl("agent://@studio"), ctx)).toBeNull();
 	});
+
+	it("keeps the daemon alive while federation is running and releases keepalive once stopped", async () => {
+		const dir = await makeTempDir("omp-fed-keepalive-");
+		const bridge = new AgentsRoomBridge();
+		const mod = createFederationModule({ bridge, providersFactory: () => [] });
+		const ctx = makeContext(dir);
+		await mod.init(ctx);
+		cleanups.push(() => mod.dispose());
+
+		expect(mod.keepsDaemonAlive()).toBe(false);
+		await mod.call(
+			ctx,
+			"start",
+			{
+				displayName: "keepalive-node",
+				bindEndpoint: "127.0.0.1:0",
+				advertiseHost: "127.0.0.1",
+				identityFile: path.join(dir, "id.json"),
+				mdns: false,
+				tailscale: false,
+			},
+			dummyClient,
+			undefined,
+		);
+		expect(mod.keepsDaemonAlive()).toBe(true);
+
+		await mod.call(ctx, "stop", {}, dummyClient, undefined);
+		expect(mod.keepsDaemonAlive()).toBe(false);
+	});
 });

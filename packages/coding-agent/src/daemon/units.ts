@@ -592,12 +592,15 @@ export class UnitTable {
 		this.#inheritedFds.clear();
 	}
 
-	/** Whether a unit other than a `hold: "detached"` one is live, or restored units still wait for their clients. */
+	/** Whether a unit other than a `hold: "detached"` one is live, a module holds active listeners, or restored units still wait for their clients. */
 	keepsDaemonAlive(): boolean {
 		if (Date.now() < this.#holdIdleUntil) return true;
 		for (const entry of this.#units.values()) {
 			if (entry.externalConnection !== undefined) continue;
 			if (!isTerminal(entry.snapshot.state) && entry.snapshot.policy.hold !== "detached") return true;
+		}
+		for (const module of this.#modules.values()) {
+			if (module.keepsDaemonAlive?.()) return true;
 		}
 		return this.#starting.size > 0;
 	}

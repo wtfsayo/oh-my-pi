@@ -409,6 +409,10 @@ export class FederationDaemonModule implements DaemonModule {
 		}
 	}
 
+	keepsDaemonAlive(): boolean {
+		return this.#service?.started === true;
+	}
+
 	async dispose(): Promise<void> {
 		await this.#stopService(false);
 	}

@@ -330,14 +330,22 @@ async function writeVault(entry: { service: string; name: string }, value: strin
 	}
 }
 
+/** Derive a deterministic vault entry name scoped to one state directory so parallel installs do not collide. */
+export async function defaultVaultNameForStateDir(stateDir: string): Promise<string> {
+	const directory = path.join(stateDir, "federation");
+	const resolved = await fs.realpath(directory).catch(() => path.resolve(directory));
+	return `${DEFAULT_VAULT_NAME}:${base64Url(sha256(Buffer.from(resolved, "utf8"))).slice(0, 16)}`;
+}
+
 /** Load or create the machine identity. Vault is the default; identityFile is an explicit isolated alternative. */
 export async function loadOrCreateIdentity(options: IdentityOptions): Promise<IdentityMaterial> {
 	const directory = path.join(options.stateDir, "federation");
 	await ensurePrivateDirectory(directory);
 	const metadataPath = path.join(directory, "identity.json");
+	const service = options.vaultService ?? DEFAULT_VAULT_SERVICE;
 	const vaultEntry = {
-		service: options.vaultService ?? DEFAULT_VAULT_SERVICE,
-		name: options.vaultName ?? DEFAULT_VAULT_NAME,
+		service,
+		name: options.vaultName ?? (await defaultVaultNameForStateDir(options.stateDir)),
 	};
 	return withFileLock(path.join(directory, "identity"), async () => {
 		if (options.identityFile) {
@@ -352,7 +360,16 @@ export async function loadOrCreateIdentity(options: IdentityOptions): Promise<Id
 			return created;
 		}
 		const metadata = await readJsonFile<PublicIdentityRecord>(metadataPath);
-		const privateValue = await readVault(vaultEntry);
+		let privateValue = await readVault(vaultEntry);
+		if (metadata && !privateValue && !options.vaultName) {
+			const legacy = await readVault({ service, name: DEFAULT_VAULT_NAME });
+			if (legacy) {
+				const parsedLegacy = JSON.parse(legacy) as PrivateIdentityRecord;
+				if (parsedLegacy.machineUuid === metadata.machineUuid) {
+					privateValue = legacy;
+				}
+			}
+		}
 		if (metadata && privateValue) {
 			const material = combine(metadata, JSON.parse(privateValue) as PrivateIdentityRecord);
 			validateIdentity(material);

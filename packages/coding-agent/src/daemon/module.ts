@@ -152,6 +152,8 @@ export interface DaemonModule {
 	): Promise<ModuleUnit | undefined>;
 	/** A client connection closed. */
 	disconnected?(client: ModuleClient): void;
+	/** Whether this module holds active listeners that require the daemon to stay alive without open clients. */
+	keepsDaemonAlive?(): boolean;
 	/** Why a planned re-exec would discard non-transferable live state; undefined when it would not. Unexpected daemon exits remain possible. */
 	upgradeBlocker?(): string | undefined;
 	/** Daemon is stopping or being replaced. */
