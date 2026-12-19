@@ -12,9 +12,10 @@ import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { canonicalProjectDir, daemonClient } from "../daemon/client";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
+import type { InternalUrl } from "../internal-urls/types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
-import { IrcBus } from "./bus";
+import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import { IrcBus, reviveLocalAgent } from "./bus";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
@@ -24,6 +25,8 @@ import {
 	type MeshDown,
 	type MeshPeer,
 	type MeshRemoteMachine,
+	type MeshRemoteReadResult,
+	type MeshRemoteReviveResult,
 	type MeshSubagent,
 	type MeshUp,
 	type PeerAddress,
@@ -52,6 +55,14 @@ export class AgentMesh {
 	#peers = new Map<number, MeshPeer>();
 	#remoteMachines = new Map<string, MeshRemoteMachine>();
 	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
+	readonly #pendingReads = new Map<
+		string,
+		{ resolve: (result: MeshRemoteReadResult) => void; timer: NodeJS.Timeout }
+	>();
+	readonly #pendingRevives = new Map<
+		string,
+		{ resolve: (result: MeshRemoteReviveResult) => void; timer: NodeJS.Timeout }
+	>();
 	readonly #wakes = new WakeBudget<string | number>();
 	#publishQueued = false;
 
@@ -201,6 +212,63 @@ export class AgentMesh {
 		return promise;
 	}
 
+	/** Stream a remote paired machine's agent output/progress/JSON-path over federation mTLS. */
+	readRemote(to: PeerAddress, segments?: string[]): Promise<MeshRemoteReadResult> {
+		const tunnel = this.#tunnel;
+		if (!tunnel) return Promise.resolve({ ok: false, error: "Not connected to the agent mesh." });
+		if (to.machine === undefined) {
+			return Promise.resolve({ ok: false, error: "readRemote requires a remote machine address." });
+		}
+		const id = crypto.randomUUID();
+		const { promise, resolve } = Promise.withResolvers<MeshRemoteReadResult>();
+		const timer = setTimeout(() => {
+			if (this.#pendingReads.delete(id)) {
+				resolve({ ok: false, error: "Remote read timed out." });
+			}
+		}, RECEIPT_TIMEOUT_MS);
+		timer.unref();
+		this.#pendingReads.set(id, { resolve, timer });
+		this.#emit({
+			t: "read_remote",
+			id,
+			machine: to.machine,
+			...(to.pid !== undefined ? { toPid: to.pid } : {}),
+			target: to.id ?? MAIN_AGENT_ID,
+			...(segments?.length ? { segments } : {}),
+		});
+		return promise;
+	}
+
+	/** Request remote revival of a parked/aborted agent on a paired remote machine (requires `acl.revive`). */
+	reviveRemote(to: PeerAddress, from: string, reason?: string): Promise<MeshRemoteReviveResult> {
+		const tunnel = this.#tunnel;
+		if (!tunnel) return Promise.resolve({ outcome: "failed", error: "Not connected to the agent mesh." });
+		if (to.machine === undefined) {
+			return Promise.resolve({ outcome: "failed", error: "reviveRemote requires a remote machine address." });
+		}
+		const remoteKey = `remote:${(this.remoteMachine(to.machine)?.alias ?? to.machine).toLowerCase()}`;
+		this.#wakes.sent(remoteKey);
+		const id = crypto.randomUUID();
+		const { promise, resolve } = Promise.withResolvers<MeshRemoteReviveResult>();
+		const timer = setTimeout(() => {
+			if (this.#pendingRevives.delete(id)) {
+				resolve({ outcome: "failed", error: "Remote revive timed out." });
+			}
+		}, RECEIPT_TIMEOUT_MS);
+		timer.unref();
+		this.#pendingRevives.set(id, { resolve, timer });
+		this.#emit({
+			t: "revive_remote",
+			id,
+			machine: to.machine,
+			...(to.pid !== undefined ? { toPid: to.pid } : {}),
+			target: to.id ?? MAIN_AGENT_ID,
+			from,
+			...(reason ? { reason } : {}),
+		});
+		return promise;
+	}
+
 	/** A person submitted input to this instance; see {@link WakeBudget.attended}. */
 	noteUserInput(): void {
 		this.#wakes.attended();
@@ -229,6 +297,16 @@ export class AgentMesh {
 			pending.resolve({ to: "", outcome: "failed", error: "Agent mesh connection closed." });
 		}
 		this.#pending.clear();
+		for (const pending of this.#pendingReads.values()) {
+			clearTimeout(pending.timer);
+			pending.resolve({ ok: false, error: "Agent mesh connection closed." });
+		}
+		this.#pendingReads.clear();
+		for (const pending of this.#pendingRevives.values()) {
+			clearTimeout(pending.timer);
+			pending.resolve({ outcome: "failed", error: "Agent mesh connection closed." });
+		}
+		this.#pendingRevives.clear();
 	}
 
 	#rejoin(): void {
@@ -363,7 +441,71 @@ export class AgentMesh {
 			case "deliver":
 				void this.#deliver(message);
 				return;
+			case "read_local":
+				void this.#handleReadLocal(message);
+				return;
+			case "read_result": {
+				const pending = this.#pendingReads.get(message.id);
+				if (!pending) return;
+				this.#pendingReads.delete(message.id);
+				clearTimeout(pending.timer);
+				pending.resolve(message.result);
+				return;
+			}
+			case "revive_local":
+				void this.#handleReviveLocal(message);
+				return;
+			case "revive_result": {
+				const pending = this.#pendingRevives.get(message.id);
+				if (!pending) return;
+				this.#pendingRevives.delete(message.id);
+				clearTimeout(pending.timer);
+				pending.resolve(message.result);
+				return;
+			}
 		}
+	}
+
+	async #handleReadLocal(message: Extract<MeshDown, { t: "read_local" }>): Promise<void> {
+		let result: MeshRemoteReadResult;
+		try {
+			const { AgentProtocolHandler } = await import("../internal-urls/agent-protocol");
+			const handler = new AgentProtocolHandler();
+			const encodedPath =
+				message.segments && message.segments.length > 0
+					? `/${message.segments.map(encodeURIComponent).join("/")}`
+					: "";
+			const parsed = new URL(`agent://${encodeURIComponent(message.target)}${encodedPath}`) as InternalUrl;
+			parsed.rawHost = message.target;
+			const sessionFile = this.#session.sessionManager.getSessionFile() ?? undefined;
+			const resource = await handler.resolve(parsed, {
+				...(sessionFile ? { sessionFile } : {}),
+				agentRegistry: AgentRegistry.global(),
+			});
+			result = {
+				ok: true,
+				content: resource.content,
+				contentType: resource.contentType,
+				...(resource.notes ? { notes: resource.notes } : {}),
+			};
+		} catch (error) {
+			result = { ok: false, error: toError(error).message };
+		}
+		this.#emit({ t: "read_result", id: message.id, result });
+	}
+
+	async #handleReviveLocal(message: Extract<MeshDown, { t: "revive_local" }>): Promise<void> {
+		let result: MeshRemoteReviveResult;
+		try {
+			const sessionFile = this.#session.sessionManager.getSessionFile() ?? undefined;
+			if (sessionFile) {
+				await ensurePersistedRoster(AgentRegistry.global(), sessionFile);
+			}
+			result = await reviveLocalAgent(message.target);
+		} catch (error) {
+			result = { outcome: "failed", error: toError(error).message };
+		}
+		this.#emit({ t: "revive_result", id: message.id, result });
 	}
 
 	async #deliver(message: Extract<MeshDown, { t: "deliver" }>): Promise<void> {
@@ -392,6 +534,7 @@ export class AgentMesh {
 					to: message.to,
 					body: message.body,
 					localOnly: true,
+					...(message.allowRevive !== undefined ? { allowRevive: message.allowRevive } : {}),
 					...(message.progress ? { progress: true } : {}),
 				});
 			} catch (error) {

@@ -1,11 +1,11 @@
 # Federation
 
-Cross-machine pairing, P2P discovery, signed endpoint mobility, presence, and agent-message delivery for OMP. Wired into the shared per-user daemon (`daemon/modules/federation.ts` ↔ `daemon/modules/agents.ts`) and exposed via `omp federation` and `agent://<pid>@<machine>`. Opt-in by default: nothing binds network listeners until `omp federation start` (or a persisted `enabled: true` config) starts the module.
+Cross-machine pairing, P2P discovery, signed endpoint mobility, WAN NAT hole-punching and zero-knowledge relay transport, presence, agent-message delivery, remote transcript streaming, and remote agent revive for OMP. Wired into the shared per-user daemon (`daemon/modules/federation.ts` ↔ `daemon/modules/agents.ts`) and exposed via `omp federation` and `agent://<pid>@<machine>`. Opt-in by default: nothing binds network listeners until `omp federation start` (or a persisted `enabled: true` config) starts the module.
 
 ## Discovery & pairing
 
-- **Untrusted candidate discovery** (`discovery.ts`): LAN mDNS / DNS-SD (`_omp-fed._tcp.local.` on UDP `224.0.0.251:5353`) and Tailnet discovery (local `tailscale status --json` plus bounded TCP probes on default pairing port `44270` and known peer ports). Discovery never grants trust or auto-pairs.
-- Manual `host:port` pairing remains supported.
+- **Untrusted candidate discovery** (`discovery.ts`): LAN mDNS / DNS-SD (`_omp-fed._tcp.local.` on UDP `224.0.0.251:5353`), Tailnet discovery (local `tailscale status --json` plus bounded TCP probes on default pairing port `44270` and known peer ports), and optional WAN rendezvous discovery via `RelayDiscoveryProvider` when `--relay <host:port>` is configured. Discovery never grants trust or auto-pairs.
+- Manual `host:port` and `relay:<machineUuid>` pairing are supported.
 - The plaintext pairing listener uses port `P`; the mTLS federation listener uses `P+1`. Binding a wildcard address (`0.0.0.0`, `::`) requires an explicit non-wildcard `advertiseHost` (or a separate `bindEndpoint`) so peers never advertise an undialable address.
 - The responder must call `openPairingWindow()` before accepting `PairStart`.
 - `requestPair()` returns a full 256-bit transcript fingerprint. Both operators must call `approve()` with that exact fingerprint, then the initiator calls `confirmPair()`.
@@ -21,6 +21,17 @@ Presence is signed, sequenced, replay-checked, and expires after 120 seconds. Me
 
 The shared `WakeBudget` permits 20 incoming messages per peer in ten minutes; replays are rejected without spending budget and over-budget floods never enter the replay cache. `noteUserInput()` resets budgets for peers the local user recently messaged, matching the local mesh's anti-ping-pong behavior; only a verified, non-failed delivery counts as messaging a peer. Incoming mTLS connections authenticate the client certificate against active peers before checking capabilities or ACLs, returning one generic rejection to unauthenticated clients. Connections enforce absolute deadlines (10 seconds by default, 120 seconds for message delivery/receipts), bounded unread frame queues, and half-close grace timeouts. Pre-handshake TLS sockets are bounded per IP, and pre-auth error responses use an allowlist of safe protocol messages so internal errors never echo back.
 
+## Remote transcript streaming & remote revive
+
+- **Remote transcript streaming:** `readRemoteAgent()` sends an Ed25519-signed `AgentReadRequest` (`omp-federation/1:read-request\0`) over pinned mTLS (gated by `acl.message` + `message` capability on both peers) and streams ordered, individually Ed25519-signed `AgentReadChunk` frames (`omp-federation/1:read-chunk\0`, up to 32 KiB per chunk and 2 MiB total). Local `read agent://<pid>@<machine>/<id>` and `read agent://<pid>@<machine>/<id>/<json/path>` resolve through the daemon bridge to the remote machine's `AgentProtocolHandler`, falling back to presence metadata only for bare machine/session URLs or when remote read fails.
+- **Remote revive (fail-closed):** New identities advertise `["presence", "message", "revive"]`, while per-peer ACLs default to `{ presence: true, message: false, revive: false }`. Explicit `reviveRemoteAgent()` (`omp federation revive`) requires `revive` capability + `acl.revive` on *both* peers, sends an Ed25519-signed `AgentReviveRequest` (`omp-federation/1:revive-request\0`, replay-protected and wake-budgeted), and invokes the remote `AgentLifecycleManager.ensureLive()` returning a signed `AgentReviveReceipt`. Incoming messages to parked/aborted agents pass `allowRevive: active.acl.revive` to `IrcBus`, so implicit revive is also blocked fail-closed unless `acl.revive` is explicitly enabled.
+
+## WAN NAT traversal & zero-knowledge relay
+
+- **STUN discovery (`stun.ts`):** RFC 5389 Binding Request client with `XOR-MAPPED-ADDRESS` / `MAPPED-ADDRESS` decoding and optional built-in UDP STUN reflector on the relay server.
+- **UDP NAT hole-punching (`udp-stream.ts`):** Simultaneous UDP hole-punching coordinated through the rendezvous server, carrying a reliable ordered ARQ `Duplex` byte stream (`SYN`/`ACK`/`DATA`/`FIN`) directly between peers.
+- **Zero-knowledge relay (`relay.ts`):** Standalone `omp federation relay [--port P] [--bind host]` server. Peers authenticate control connections with Ed25519-signed, challenge-bound `RelayRegister` (`omp-federation/1:relay-register\0`). When direct TCP/mTLS fails (cached for 30s per peer and invalidated on endpoint updates), `FederationService` cascades `direct → UDP hole-punch → zero-knowledge relay`. Both hole-punched UDP streams and relayed TCP tunnels carry the full pinned mutual-TLS handshake and Ed25519-signed federation frames end-to-end, so the relay never sees plaintext or authenticates application messages.
+
 ## Endpoint mobility
 
 Paired peers can change IP or port without re-pairing while keeping their pinned Ed25519 and P-256 keys unchanged:
@@ -30,19 +41,18 @@ Paired peers can change IP or port without re-pairing while keeping their pinned
 
 ## Agent mesh integration & CLI
 
-- The daemon `federation` module bridges live local `RoomUnit` sessions into `Presence` and fans out paired remote machines to local OMP sessions via `remote_roster` (`AGENT_MESH_VERSION = 4`).
-- Local sessions inspect paired remote machines with `agent://peers?remote`, `agent://peers?all`, or `agent://peers?remote&json`, and message them via `write agent://<pid>@<machine>` (or `agent://@<machine>` when the remote machine has one live session, and `agent://<pid>@<machine>/<id>` for subagents).
-- Operator CLI: `omp federation start|stop|status|discover|window|pending|pair|approve|confirm|acl|remove|roster|announce|send`.
+- The daemon `federation` module bridges live local `RoomUnit` sessions into `Presence`, fans out paired remote machines via `remote_roster`, and bridges `read_remote` / `revive_remote` over the daemon mesh (`AGENT_MESH_VERSION = 5`).
+- Local sessions inspect paired remote machines with `agent://peers?remote`, `agent://peers?all`, or `agent://peers?remote&json`, read remote transcripts via `read agent://<pid>@<machine>/<id>` (with optional JSON path extraction), and message them via `write agent://<pid>@<machine>` (or `agent://@<machine>` when the remote machine has one live session, and `agent://<pid>@<machine>/<id>` for subagents).
+- Operator CLI: `omp federation start|stop|status|discover|window|pending|pair|approve|confirm|acl|remove|roster|announce|send|read|revive|relay`.
 
 ## Current limits
 
-- No WAN NAT traversal / hole-punching / relay transport (LAN mDNS and Tailnet only).
-- No remote revive or remote transcript streaming (`read agent://<pid>@<machine>` returns advertised presence/status metadata only).
+- NAT hole-punching works across endpoint-independent and address-restricted cone NATs; symmetric NATs automatically fall back to the zero-knowledge byte relay.
 - The live harness uses explicit harness control over SSH for test orchestration. SSH is not the A2A data channel.
 
 ## Verification
 
-Run the federation, discovery, and daemon bridge tests from the repository root:
+Run the federation, discovery, WAN transport, read/revive, and daemon bridge tests from the repository root:
 
 ```sh
 bun test packages/coding-agent/test/federation-*.test.ts \

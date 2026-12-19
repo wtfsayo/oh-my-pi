@@ -670,18 +670,37 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		});
 	}
 
-	#resolveRemotePeer(url: InternalUrl, target: PidTarget): InternalResource {
+	async #resolveRemotePeer(url: InternalUrl, target: PidTarget): Promise<InternalResource> {
+		const mesh = agentMesh();
 		const machineSelector = target.address.machine!;
-		const machine = agentMesh()?.remoteMachine(machineSelector);
+		const machine = mesh?.remoteMachine(machineSelector);
 		if (!machine) {
 			throw new Error(
 				`Unknown paired remote machine "${machineSelector}". List remote machines with agent://peers?remote`,
 			);
 		}
-		if (target.segments.length > 0) {
-			throw new Error("Remote federated agents do not expose local JSON output paths.");
-		}
 		const address = formatPeerAddress(target.address);
+		if (machine.online && machine.acl.message && mesh) {
+			const streamed = await mesh.readRemote(target.address, target.segments);
+			if (!streamed.ok) {
+				throw new Error(`Remote read failed for agent://${address}: ${streamed.error}`);
+			}
+			const notes = [`Streamed from @${machine.alias} (${machine.displayName})`, ...(streamed.notes ?? [])];
+			return {
+				url: url.href,
+				content: streamed.content,
+				contentType: streamed.contentType,
+				size: Buffer.byteLength(streamed.content, "utf-8"),
+				notes,
+				shape: target.segments.length > 0 ? "value" : "document",
+			};
+		}
+		if (target.segments.length > 0) {
+			const reason = !machine.online
+				? `@${machine.alias} is offline`
+				: `message ACL is disabled for @${machine.alias}`;
+			throw new Error(`Cannot read remote JSON path on agent://${address}: ${reason}.`);
+		}
 		const matchingSessions = machine.sessions.filter(session => {
 			if (target.address.pid !== undefined && session.pid !== target.address.pid) return false;
 			if (target.address.id !== undefined && session.agentId !== target.address.id) return false;
@@ -692,6 +711,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			`Machine: ${machine.displayName} (@${machine.alias}, ${machine.online ? "online" : "offline"})`,
 			`Endpoint: ${machine.endpoint}`,
 			`Message ACL: ${machine.acl.message ? "allowed" : "disabled"}`,
+			`Revive ACL: ${machine.acl.revive ? "allowed" : "disabled"}`,
 		];
 		if (matchingSessions.length > 0) {
 			lines.push("", "## Advertised sessions");
@@ -705,10 +725,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		} else if (machine.online) {
 			lines.push("", "No matching active session is currently advertised in presence.");
 		}
-		lines.push(
-			"",
-			`Remote transcripts are stored on ${machine.displayName}. Use \`write agent://${address}\` to send a message.`,
-		);
+		const hint = !machine.acl.message
+			? `Enable \`omp federation acl ${machine.alias} --message\` on both machines to stream outputs and send messages.`
+			: `${machine.displayName} is currently offline; remote output streaming is unavailable.`;
+		lines.push("", hint);
 		const content = `${lines.join("\n")}\n`;
 		return {
 			url: url.href,

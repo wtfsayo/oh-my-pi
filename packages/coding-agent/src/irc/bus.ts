@@ -81,7 +81,57 @@ export interface UnansweredSend {
 }
 
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { localOnly?: boolean };
+export type IrcSend = Omit<IrcMessage, "id" | "ts"> & {
+	localOnly?: boolean;
+	/** Whether delivering to a parked/aborted recipient may trigger lifecycle revival. Defaults to true. */
+	allowRevive?: boolean;
+};
+
+export interface IrcReviveResult {
+	outcome: "revived" | "already_live" | "failed";
+	status?: string;
+	error?: string;
+}
+
+/** Revive a parked or aborted local agent through its lifecycle manager, or report if already live. */
+export async function reviveLocalAgent(
+	target: string,
+	registry: AgentRegistryApi = AgentRegistry.global(),
+	lifecycle: AgentLifecycleApi = AgentLifecycleManager.global(),
+): Promise<IrcReviveResult> {
+	const ref = registry.get(target);
+	if (!ref) {
+		return {
+			outcome: "failed",
+			error: `Unknown agent "${target}" — check the subagent roster or read history:// for known peers.`,
+		};
+	}
+	if (ref.kind === "advisor") {
+		return {
+			outcome: "failed",
+			error: `Agent "${target}" is a read-only advisor transcript and cannot be revived.`,
+		};
+	}
+	const lifecycleOwnsRegistry = lifecycle.manages(registry);
+	const needsLifecycleGate =
+		ref.status === "parked" ||
+		ref.status === "aborted" ||
+		(lifecycleOwnsRegistry && (lifecycle.isParking(target) || lifecycle.has(target)));
+	if (!needsLifecycleGate) {
+		return ref.session
+			? { outcome: "already_live", status: ref.status }
+			: { outcome: "failed", error: `Agent "${target}" has no live session and is not revivable.` };
+	}
+	const priorSession = ref.session;
+	try {
+		const liveSession = await lifecycle.ensureLive(target);
+		const revived = !priorSession || liveSession !== priorSession;
+		const status = registry.get(target)?.status ?? "idle";
+		return { outcome: revived ? "revived" : "already_live", status };
+	} catch (error) {
+		return { outcome: "failed", error: error instanceof Error ? error.message : String(error) };
+	}
+}
 
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
@@ -200,12 +250,12 @@ export class IrcBus implements IrcBusApi {
 	 * `wait`/`inbox` and inflate unread counts. Only a failed live hand-off
 	 * is buffered for the recipient to drain later.
 	 */
-	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
+	async send({ localOnly, allowRevive, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly });
+		const receipt = await this.#deliver(message, { localOnly, allowRevive });
 		if (receipt.outcome !== "failed") {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
@@ -315,7 +365,10 @@ export class IrcBus implements IrcBusApi {
 		return this.#lastReply.get(from)?.get(to)?.ts;
 	}
 
-	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
+	async #deliver(
+		message: IrcMessage,
+		options: { localOnly?: boolean; allowRevive?: boolean },
+	): Promise<IrcDeliveryReceipt> {
 		const ref = this.#registry.get(message.to);
 		const mesh = ref || options.localOnly ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
@@ -370,6 +423,18 @@ export class IrcBus implements IrcBusApi {
 		const priorSession = ref.session;
 		let revived = false;
 		if (needsLifecycleGate) {
+			const wouldRevive =
+				ref.status === "parked" ||
+				ref.status === "aborted" ||
+				!priorSession ||
+				(lifecycleOwnsRegistry && lifecycle.isParking(message.to));
+			if (options.allowRevive === false && wouldRevive) {
+				return {
+					to: message.to,
+					outcome: "failed",
+					error: `Agent "${message.to}" is ${ref.status}; revive ACL is disabled for this peer.`,
+				};
+			}
 			try {
 				const liveSession = await lifecycle.ensureLive(message.to);
 				// Revival = we did not keep the same live instance (parked start, or

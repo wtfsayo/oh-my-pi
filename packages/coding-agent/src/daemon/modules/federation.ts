@@ -14,6 +14,7 @@ import {
 	detectLocalTailscaleIp,
 	DiscoveryManager,
 	MdnsDiscoveryProvider,
+	RelayDiscoveryProvider,
 	TailscaleDiscoveryProvider,
 	type DiscoveredPeer,
 	type DiscoveryProvider,
@@ -21,10 +22,25 @@ import {
 import { loadOrCreateIdentity } from "../../irc/federation/identity";
 import { ensurePrivateDirectory, readJsonFile, writeJsonAtomic } from "../../irc/federation/persistence";
 import { formatEndpoint, isWildcardHost, parseEndpoint, type PresenceAgent } from "../../irc/federation/protocol";
-import { FederationService, type FederationRoster, type IncomingAgentMessage } from "../../irc/federation/service";
+import { FederationRelayClient } from "../../irc/federation/relay";
+import {
+	FederationService,
+	type AgentReadResult,
+	type AgentReviveResult,
+	type FederationRoster,
+	type IncomingAgentMessage,
+	type IncomingAgentRead,
+	type IncomingAgentRevive,
+} from "../../irc/federation/service";
 import type { PeerAcl } from "../../irc/federation/store";
 import type { IrcDeliveryReceipt } from "../../irc/irc-types";
-import type { MeshPeer, MeshRemoteMachine, MeshRemoteSession } from "../../irc/mesh-protocol";
+import type {
+	MeshPeer,
+	MeshRemoteMachine,
+	MeshRemoteReadResult,
+	MeshRemoteReviveResult,
+	MeshRemoteSession,
+} from "../../irc/mesh-protocol";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { DaemonModule, ModuleClient, ModuleContext, ModuleOpen, ModuleUnit } from "../module";
 import type { UnitPolicy, UnitSnapshot } from "../protocol";
@@ -32,6 +48,8 @@ import {
 	defaultAgentsBridge,
 	type AgentsFederationBridge,
 	type AgentsRoomBridge,
+	type RemoteReadParams,
+	type RemoteReviveParams,
 	type RemoteSendParams,
 } from "./agents";
 
@@ -51,6 +69,9 @@ export interface FederationDaemonConfig {
 	identityFile?: string;
 	mdns?: boolean;
 	tailscale?: boolean;
+	relayEndpoint?: string;
+	stunServers?: string[];
+	disableHolePunch?: boolean;
 }
 
 export interface FederationStartParams {
@@ -61,6 +82,9 @@ export interface FederationStartParams {
 	identityFile?: string;
 	mdns?: boolean;
 	tailscale?: boolean;
+	relayEndpoint?: string;
+	stunServers?: string[];
+	disableHolePunch?: boolean;
 	persist?: boolean;
 }
 
@@ -68,6 +92,7 @@ export interface FederationStatusSnapshot {
 	running: boolean;
 	stateDir: string;
 	config: FederationDaemonConfig;
+	relayConnected?: boolean;
 	local?: FederationRoster["local"];
 	peers: FederationRoster["peers"];
 	pendingCount: number;
@@ -172,6 +197,7 @@ export class FederationDaemonModule implements DaemonModule {
 	#context: ModuleContext | undefined;
 	#config: FederationDaemonConfig = { enabled: false, mdns: true, tailscale: true };
 	#service: FederationService | undefined;
+	#relayClient: FederationRelayClient | undefined;
 	#discovery: DiscoveryManager | undefined;
 	#unsubscribeRoster: (() => void) | undefined;
 	#unsubscribeLocalRoster: (() => void) | undefined;
@@ -224,6 +250,9 @@ export class FederationDaemonModule implements DaemonModule {
 			case "status":
 				return this.#status();
 			case "start": {
+				const stunServers = Array.isArray(input.stunServers)
+					? input.stunServers.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+					: undefined;
 				const startParams: FederationStartParams = {
 					...(typeof input.displayName === "string" ? { displayName: input.displayName } : {}),
 					...(typeof input.bindEndpoint === "string" ? { bindEndpoint: input.bindEndpoint } : {}),
@@ -232,6 +261,9 @@ export class FederationDaemonModule implements DaemonModule {
 					...(typeof input.identityFile === "string" ? { identityFile: input.identityFile } : {}),
 					...(typeof input.mdns === "boolean" ? { mdns: input.mdns } : {}),
 					...(typeof input.tailscale === "boolean" ? { tailscale: input.tailscale } : {}),
+					...(typeof input.relayEndpoint === "string" ? { relayEndpoint: input.relayEndpoint } : {}),
+					...(stunServers ? { stunServers } : {}),
+					...(typeof input.disableHolePunch === "boolean" ? { disableHolePunch: input.disableHolePunch } : {}),
 					...(typeof input.persist === "boolean" ? { persist: input.persist } : {}),
 				};
 				await this.#startService(
@@ -244,6 +276,9 @@ export class FederationDaemonModule implements DaemonModule {
 						identityFile: startParams.identityFile ?? this.#config.identityFile,
 						mdns: startParams.mdns ?? this.#config.mdns ?? true,
 						tailscale: startParams.tailscale ?? this.#config.tailscale ?? true,
+						relayEndpoint: startParams.relayEndpoint ?? this.#config.relayEndpoint,
+						stunServers: startParams.stunServers ?? this.#config.stunServers,
+						disableHolePunch: startParams.disableHolePunch ?? this.#config.disableHolePunch,
 					},
 					startParams.persist !== false,
 				);
@@ -346,6 +381,29 @@ export class FederationDaemonModule implements DaemonModule {
 				const body = expectNonEmptyString(input.body, "body");
 				return service.sendMessage(peer.machineUuid, to, from, body);
 			}
+			case "read": {
+				const service = this.#requireService();
+				const selector = expectNonEmptyString(input.peer ?? input.machine, "peer");
+				const peer = service.resolvePeer(selector);
+				if (!peer) throw new Error(`Unknown active peer: ${selector}`);
+				const target =
+					typeof input.target === "string" && input.target.trim() ? input.target.trim() : MAIN_AGENT_ID;
+				const segments = Array.isArray(input.segments)
+					? input.segments.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+					: undefined;
+				return service.readRemoteAgent(peer.machineUuid, target, segments ? { segments } : undefined);
+			}
+			case "revive": {
+				const service = this.#requireService();
+				const selector = expectNonEmptyString(input.peer ?? input.machine, "peer");
+				const peer = service.resolvePeer(selector);
+				if (!peer) throw new Error(`Unknown active peer: ${selector}`);
+				const target =
+					typeof input.target === "string" && input.target.trim() ? input.target.trim() : MAIN_AGENT_ID;
+				const from = typeof input.from === "string" && input.from.trim() ? input.from.trim() : "operator";
+				const reason = typeof input.reason === "string" && input.reason.trim() ? input.reason.trim() : undefined;
+				return service.reviveRemoteAgent(peer.machineUuid, target, from, reason);
+			}
 			default:
 				throw new Error(`Unknown federation method: ${method}`);
 		}
@@ -363,6 +421,9 @@ export class FederationDaemonModule implements DaemonModule {
 	}
 
 	#resolvePairTarget(target: string): string {
+		if (/^relay:[A-Za-z0-9_-]{16,64}$/.test(target.trim())) {
+			return target.trim();
+		}
 		try {
 			parseEndpoint(target);
 			return target;
@@ -370,7 +431,7 @@ export class FederationDaemonModule implements DaemonModule {
 			const cached = this.#lastDiscovered.get(target) ?? this.#lastDiscovered.get(target.toLowerCase());
 			if (cached) return cached.pairingEndpoint;
 			throw new Error(
-				`Invalid pairing endpoint ${JSON.stringify(target)}; pass host:port or run \`omp federation discover\` first.`,
+				`Invalid pairing endpoint ${JSON.stringify(target)}; pass host:port, relay:<machineUuid>, or run \`omp federation discover\` first.`,
 			);
 		}
 	}
@@ -382,6 +443,7 @@ export class FederationDaemonModule implements DaemonModule {
 				running: false,
 				stateDir,
 				config: { ...this.#config },
+				relayConnected: false,
 				peers: [],
 				pendingCount: 0,
 			};
@@ -391,6 +453,7 @@ export class FederationDaemonModule implements DaemonModule {
 			running: true,
 			stateDir,
 			config: { ...this.#config },
+			relayConnected: this.#relayClient?.connected ?? false,
 			local: roster.local,
 			peers: roster.peers,
 			pendingCount: this.#service.listPending().length,
@@ -403,6 +466,7 @@ export class FederationDaemonModule implements DaemonModule {
 			: [
 					...(config.mdns !== false ? [new MdnsDiscoveryProvider({ logger })] : []),
 					...(config.tailscale !== false ? [new TailscaleDiscoveryProvider({ logger })] : []),
+					...(this.#relayClient ? [new RelayDiscoveryProvider(this.#relayClient)] : []),
 				];
 		const lookup = service
 			? {
@@ -448,17 +512,39 @@ export class FederationDaemonModule implements DaemonModule {
 			...(config.identityFile ? { identityFile: config.identityFile } : {}),
 		});
 
+		let relayClient: FederationRelayClient | undefined;
+		if (config.relayEndpoint?.trim()) {
+			relayClient = new FederationRelayClient({
+				relayEndpoint: config.relayEndpoint.trim(),
+				identity,
+				...(config.stunServers?.length ? { stunServers: config.stunServers } : {}),
+				...(config.disableHolePunch ? { disableHolePunch: true } : {}),
+			});
+			try {
+				await relayClient.start();
+			} catch (error) {
+				logger.warn("Federation relay connection failed; continuing with direct transport", {
+					relay: config.relayEndpoint,
+					error: errorMessage(error),
+				});
+			}
+		}
+
 		const service = await FederationService.create({
 			stateDir,
 			identity,
 			bindEndpoint,
 			advertiseHost,
+			...(relayClient ? { relayClient } : {}),
 			logger,
 			agents: () => localPeersToPresenceAgents(this.#bridge.listLocalPeers()),
 			messageHandler: incoming => this.#handleIncomingMessage(incoming),
+			readHandler: incoming => this.#handleIncomingRead(incoming),
+			reviveHandler: incoming => this.#handleIncomingRevive(incoming),
 		});
 		await service.start();
 
+		this.#relayClient = relayClient;
 		this.#service = service;
 		this.#config = {
 			...config,
@@ -490,6 +576,8 @@ export class FederationDaemonModule implements DaemonModule {
 		const bridgeAdapter: AgentsFederationBridge = {
 			remoteMachines: () => (this.#service?.started ? rosterToMeshRemoteMachines(this.#service.getRoster()) : []),
 			sendRemote: params => this.#sendRemote(params),
+			readRemote: params => this.#readRemote(params),
+			reviveRemote: params => this.#reviveRemote(params),
 			noteUserInput: () => this.#service?.noteUserInput(),
 		};
 		this.#bridge.setFederation(bridgeAdapter);
@@ -517,6 +605,8 @@ export class FederationDaemonModule implements DaemonModule {
 		this.#discovery = undefined;
 		await this.#service?.stop();
 		this.#service = undefined;
+		await this.#relayClient?.stop();
+		this.#relayClient = undefined;
 		this.#config = { ...this.#config, enabled: false };
 		if (persist && this.#context) {
 			await ensurePrivateDirectory(this.#context.stateDir);
@@ -573,6 +663,72 @@ export class FederationDaemonModule implements DaemonModule {
 		}
 	}
 
+	async #readRemote(params: RemoteReadParams): Promise<MeshRemoteReadResult> {
+		const service = this.#service;
+		if (!service?.started) {
+			return { ok: false, error: "Federation is not running on this daemon." };
+		}
+		const peer = service.resolvePeer(params.machine);
+		if (!peer) {
+			return {
+				ok: false,
+				error: `Unknown paired machine "${params.machine}". Check paired peers with \`omp federation roster\`.`,
+			};
+		}
+		const wireTarget =
+			params.toPid !== undefined
+				? params.target === MAIN_AGENT_ID
+					? String(params.toPid)
+					: `${params.toPid}/${params.target}`
+				: params.target;
+		try {
+			const result = await service.readRemoteAgent(
+				peer.machineUuid,
+				wireTarget,
+				params.segments?.length ? { segments: params.segments } : undefined,
+			);
+			return {
+				ok: true,
+				content: result.content,
+				contentType: result.contentType,
+				...(result.notes ? { notes: result.notes } : {}),
+			};
+		} catch (error) {
+			return { ok: false, error: errorMessage(error) };
+		}
+	}
+
+	async #reviveRemote(params: RemoteReviveParams): Promise<MeshRemoteReviveResult> {
+		const service = this.#service;
+		if (!service?.started) {
+			return { outcome: "failed", error: "Federation is not running on this daemon." };
+		}
+		const peer = service.resolvePeer(params.machine);
+		if (!peer) {
+			return {
+				outcome: "failed",
+				error: `Unknown paired machine "${params.machine}". Check paired peers with \`omp federation roster\`.`,
+			};
+		}
+		const wireFrom = params.from === MAIN_AGENT_ID ? String(params.originPid) : `${params.originPid}/${params.from}`;
+		const wireTarget =
+			params.toPid !== undefined
+				? params.target === MAIN_AGENT_ID
+					? String(params.toPid)
+					: `${params.toPid}/${params.target}`
+				: params.target;
+		try {
+			const receipt = await service.reviveRemoteAgent(peer.machineUuid, wireTarget, wireFrom, params.reason);
+			return {
+				outcome: receipt.outcome,
+				...(receipt.status ? { status: receipt.status } : {}),
+				...(receipt.error ? { error: receipt.error } : {}),
+			};
+		} catch (error) {
+			return { outcome: "failed", error: errorMessage(error) };
+		}
+	}
+
 	async #handleIncomingMessage(
 		incoming: IncomingAgentMessage,
 	): Promise<{ outcome: "injected" | "woken" | "revived" | "failed"; error?: string }> {
@@ -588,11 +744,39 @@ export class FederationDaemonModule implements DaemonModule {
 			toPid: parsedTo.pid,
 			to: parsedTo.agentId,
 			body: incoming.body,
+			allowRevive: incoming.allowRevive,
 		});
 		return {
 			outcome: receipt.outcome,
 			...(receipt.error ? { error: receipt.error } : {}),
 		};
+	}
+
+	async #handleIncomingRead(incoming: IncomingAgentRead): Promise<AgentReadResult> {
+		const parsedTarget = parsePidQualified(incoming.target);
+		const result = await this.#bridge.readFromFederation({
+			toPid: parsedTarget.pid,
+			target: parsedTarget.agentId,
+			segments: incoming.segments,
+		});
+		if (!result.ok) {
+			throw new Error(result.error);
+		}
+		return {
+			content: result.content,
+			contentType: result.contentType,
+			...(result.notes ? { notes: result.notes } : {}),
+		};
+	}
+
+	async #handleIncomingRevive(incoming: IncomingAgentRevive): Promise<AgentReviveResult> {
+		const parsedTarget = parsePidQualified(incoming.target);
+		return this.#bridge.reviveFromFederation({
+			toPid: parsedTarget.pid,
+			target: parsedTarget.agentId,
+			from: incoming.from,
+			reason: incoming.reason,
+		});
 	}
 }
 

@@ -226,7 +226,7 @@ async function generateIdentity(options: IdentityOptions): Promise<IdentityMater
 		transportCertificate: transport.certificatePem,
 		transportCertificateHash: transport.certificateHash,
 		transportKeyEpoch: 1,
-		capabilities: options.capabilities ?? ["presence", "message"],
+		capabilities: options.capabilities ?? ["presence", "message", "revive"],
 	};
 }
 

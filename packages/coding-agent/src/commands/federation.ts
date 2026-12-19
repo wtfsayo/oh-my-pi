@@ -6,8 +6,9 @@ import { federationHelp as commandHelp } from "../cli/command-help";
 import { daemonClient } from "../daemon/client";
 import { FEDERATION_MODULE_KIND, type FederationStatusSnapshot } from "../daemon/modules/federation";
 import type { DiscoveredPeer } from "../irc/federation/discovery";
-import type { AgentMessageReceipt } from "../irc/federation/protocol";
-import type { FederationRoster, PendingApproval } from "../irc/federation/service";
+import type { AgentMessageReceipt, AgentReviveReceipt } from "../irc/federation/protocol";
+import { DEFAULT_RELAY_PORT, FederationRelayServer } from "../irc/federation/relay";
+import type { AgentReadResult, FederationRoster, PendingApproval } from "../irc/federation/service";
 
 const ACTIONS = [
 	"status",
@@ -24,6 +25,9 @@ const ACTIONS = [
 	"roster",
 	"announce",
 	"send",
+	"read",
+	"revive",
+	"relay",
 ] as const;
 
 type FederationAction = (typeof ACTIONS)[number];
@@ -41,6 +45,13 @@ function formatStatus(status: FederationStatusSnapshot): string {
 		`Machine: ${status.local.displayName} (@${status.local.alias}, ${status.local.machineUuid})`,
 		`Pairing: ${status.local.pairingEndpoint}`,
 		`Federation mTLS: ${status.local.federationEndpoint}`,
+		...(status.config.relayEndpoint
+			? [
+					`WAN Relay: ${status.config.relayEndpoint} (${status.relayConnected ? "connected" : "disconnected"}${
+						status.config.disableHolePunch ? ", relay-only" : ", holepunch+relay"
+					})`,
+				]
+			: []),
 		`Peers: ${status.peers.length} paired (${status.peers.filter(p => p.online).length} online), ${status.pendingCount} pending`,
 	];
 	for (const peer of status.peers) {
@@ -51,8 +62,9 @@ function formatStatus(status: FederationStatusSnapshot): string {
 		]
 			.filter(Boolean)
 			.join(",");
+		const transport = peer.lastTransport ? ` · via=${peer.lastTransport}` : "";
 		lines.push(
-			`  - @${peer.alias} (${peer.displayName}) · ${peer.online ? "online" : "offline"} · ${peer.endpoint} · acl=[${acl || "none"}] · ${peer.agents.length} agent(s)`,
+			`  - @${peer.alias} (${peer.displayName}) · ${peer.online ? "online" : "offline"} · ${peer.endpoint}${transport} · acl=[${acl || "none"}] · ${peer.agents.length} agent(s)`,
 		);
 	}
 	return `${lines.join("\n")}\n`;
@@ -86,8 +98,9 @@ function formatRoster(roster: FederationRoster): string {
 		return `${lines.join("\n")}\n`;
 	}
 	for (const peer of roster.peers) {
+		const transport = peer.lastTransport ? ` · via=${peer.lastTransport}` : "";
 		lines.push(
-			`\n@${peer.alias} (${peer.displayName}) · ${peer.online ? "online" : "offline"} · ${peer.endpoint} · message=${peer.acl.message ? "on" : "off"}`,
+			`\n@${peer.alias} (${peer.displayName}) · ${peer.online ? "online" : "offline"} · ${peer.endpoint}${transport} · message=${peer.acl.message ? "on" : "off"} · revive=${peer.acl.revive ? "on" : "off"}`,
 		);
 		if (peer.agents.length === 0) {
 			lines.push("  (no advertised agents)");
@@ -138,6 +151,10 @@ export default class Federation extends Command {
 		}),
 		"no-mdns": Flags.boolean({ description: "Disable LAN mDNS discovery/advertisement (start)" }),
 		"no-tailscale": Flags.boolean({ description: "Disable Tailnet discovery (start)" }),
+		relay: Flags.string({ description: "WAN rendezvous/relay server host:port (start)" }),
+		stun: Flags.string({ description: "Comma-separated STUN server host:port list (start)" }),
+		"no-hole-punch": Flags.boolean({ description: "Disable UDP hole-punching and use relay-only fallback (start)" }),
+		"no-stun": Flags.boolean({ description: "Disable built-in UDP STUN reflector (relay)" }),
 		timeout: Flags.integer({ description: "Discovery timeout in ms (discover)" }),
 		all: Flags.boolean({ description: "Include online Tailnet hosts without an open federation port (discover)" }),
 		duration: Flags.integer({ description: "Pairing window duration in seconds (window)" }),
@@ -147,8 +164,10 @@ export default class Federation extends Command {
 		"no-presence": Flags.boolean({ description: "Disable presence ACL (acl)" }),
 		revive: Flags.boolean({ description: "Enable revive ACL (acl)" }),
 		"no-revive": Flags.boolean({ description: "Disable revive ACL (acl)" }),
-		to: Flags.string({ description: "Target agent/PID on remote machine (send)" }),
-		from: Flags.string({ description: "Sender label (send)" }),
+		to: Flags.string({ description: "Target agent/PID on remote machine (send/read/revive)" }),
+		from: Flags.string({ description: "Sender label (send/revive)" }),
+		path: Flags.string({ description: "Slash-separated JSON extraction path (read)" }),
+		reason: Flags.string({ description: "Optional reason included in signed revive request (revive)" }),
 	};
 
 	static examples = [
@@ -167,6 +186,34 @@ export default class Federation extends Command {
 			return;
 		}
 		const action = args.action as FederationAction;
+		if (action === "relay") {
+			const bindEndpoint =
+				flags.bind ?? (flags.port !== undefined ? `0.0.0.0:${flags.port}` : `0.0.0.0:${DEFAULT_RELAY_PORT}`);
+			const server = new FederationRelayServer({
+				bindEndpoint,
+				enableStunReflector: !flags["no-stun"],
+			});
+			await server.start();
+			if (flags.json) {
+				writeJson({ endpoint: server.endpoint, stunEndpoint: server.stunEndpoint ?? null });
+			} else {
+				process.stdout.write(
+					`OMP federation zero-knowledge relay listening on ${server.endpoint}${
+						server.stunEndpoint ? ` (STUN UDP reflector on ${server.stunEndpoint})` : ""
+					}\nPress Ctrl+C to stop.\n`,
+				);
+			}
+			await new Promise<void>(resolve => {
+				const shutdown = (): void => {
+					process.off("SIGINT", shutdown);
+					process.off("SIGTERM", shutdown);
+					void server.stop().finally(resolve);
+				};
+				process.on("SIGINT", shutdown);
+				process.on("SIGTERM", shutdown);
+			});
+			return;
+		}
 		const client = await daemonClient();
 		const call = <T>(method: string, params?: Record<string, unknown>) =>
 			client.call<T>(FEDERATION_MODULE_KIND, method, params);
@@ -188,6 +235,16 @@ export default class Federation extends Command {
 					...(flags["identity-file"] ? { identityFile: flags["identity-file"] } : {}),
 					...(flags["no-mdns"] ? { mdns: false } : {}),
 					...(flags["no-tailscale"] ? { tailscale: false } : {}),
+					...(flags.relay ? { relayEndpoint: flags.relay } : {}),
+					...(flags.stun
+						? {
+								stunServers: flags.stun
+									.split(",")
+									.map(item => item.trim())
+									.filter(Boolean),
+							}
+						: {}),
+					...(flags["no-hole-punch"] ? { disableHolePunch: true } : {}),
 				});
 				if (flags.json) writeJson(status);
 				else process.stdout.write(formatStatus(status));
@@ -334,6 +391,47 @@ export default class Federation extends Command {
 				else {
 					process.stdout.write(
 						`Delivered to ${args.target}/${receipt.to}: ${receipt.outcome}${receipt.error ? ` (${receipt.error})` : ""}\n`,
+					);
+				}
+				return;
+			}
+			case "read": {
+				if (!args.target) {
+					throw new Error("Usage: omp federation read <peer> [target] [--path <json/path>]");
+				}
+				const target = args.extra ?? flags.to ?? "main";
+				const segments = flags.path
+					? flags.path
+							.split("/")
+							.map(part => part.trim())
+							.filter(Boolean)
+					: undefined;
+				const result = await call<AgentReadResult>("read", {
+					peer: args.target,
+					target,
+					...(segments?.length ? { segments } : {}),
+				});
+				if (flags.json) writeJson(result);
+				else process.stdout.write(result.content.endsWith("\n") ? result.content : `${result.content}\n`);
+				return;
+			}
+			case "revive": {
+				if (!args.target) {
+					throw new Error("Usage: omp federation revive <peer> [target] [--reason <text>]");
+				}
+				const target = args.extra ?? flags.to ?? "main";
+				const receipt = await call<AgentReviveReceipt>("revive", {
+					peer: args.target,
+					target,
+					...(flags.from ? { from: flags.from } : {}),
+					...(flags.reason ? { reason: flags.reason } : {}),
+				});
+				if (flags.json) writeJson(receipt);
+				else {
+					process.stdout.write(
+						`Revive ${args.target}/${receipt.target}: ${receipt.outcome}${
+							receipt.status ? ` (status=${receipt.status})` : ""
+						}${receipt.error ? ` (${receipt.error})` : ""}\n`,
 					);
 				}
 				return;

@@ -15,6 +15,8 @@ import {
 	type MeshDown,
 	type MeshPeer,
 	type MeshRemoteMachine,
+	type MeshRemoteReadResult,
+	type MeshRemoteReviveResult,
 	type MeshUp,
 } from "../../irc/mesh-protocol";
 import type { DaemonModule, ModuleTunnel, ModuleUnit } from "../module";
@@ -52,6 +54,23 @@ export interface RemoteSendParams {
 	progress?: boolean;
 }
 
+export interface RemoteReadParams {
+	originPid: number;
+	machine: string;
+	toPid?: number;
+	target: string;
+	segments?: string[];
+}
+
+export interface RemoteReviveParams {
+	originPid: number;
+	machine: string;
+	toPid?: number;
+	target: string;
+	from: string;
+	reason?: string;
+}
+
 export interface InboundFederationDelivery {
 	fromMachine: string;
 	fromPid?: number;
@@ -59,11 +78,27 @@ export interface InboundFederationDelivery {
 	toPid?: number;
 	to: string;
 	body: string;
+	allowRevive?: boolean;
+}
+
+export interface InboundFederationRead {
+	toPid?: number;
+	target: string;
+	segments?: string[];
+}
+
+export interface InboundFederationRevive {
+	toPid?: number;
+	target: string;
+	from: string;
+	reason?: string;
 }
 
 export interface AgentsFederationBridge {
 	remoteMachines(): MeshRemoteMachine[];
 	sendRemote(params: RemoteSendParams): Promise<IrcDeliveryReceipt>;
+	readRemote(params: RemoteReadParams): Promise<MeshRemoteReadResult>;
+	reviveRemote(params: RemoteReviveParams): Promise<MeshRemoteReviveResult>;
 	noteUserInput(): void;
 }
 
@@ -131,6 +166,26 @@ export class AgentsRoomBridge {
 		}
 		return this.#room.deliverFromFederation(delivery);
 	}
+
+	readFromFederation(request: InboundFederationRead): Promise<MeshRemoteReadResult> {
+		if (!this.#room) {
+			return Promise.resolve({
+				ok: false,
+				error: "No live omp instances on this machine.",
+			});
+		}
+		return this.#room.readFromFederation(request);
+	}
+
+	reviveFromFederation(request: InboundFederationRevive): Promise<MeshRemoteReviveResult> {
+		if (!this.#room) {
+			return Promise.resolve({
+				outcome: "failed",
+				error: "No live omp instances on this machine.",
+			});
+		}
+		return this.#room.reviveFromFederation(request);
+	}
 }
 
 function emit(tunnel: ModuleTunnel, message: MeshDown): void {
@@ -144,6 +199,14 @@ export class RoomUnit implements ModuleUnit {
 	readonly #exit = Promise.withResolvers<{ exitCode?: number; reason?: string }>();
 	readonly #members = new Map<number, Member>();
 	readonly #forwards = new Map<string, Forward>();
+	readonly #pendingReads = new Map<
+		string,
+		{ toPid: number; resolve: (result: MeshRemoteReadResult) => void; timer: NodeJS.Timeout }
+	>();
+	readonly #pendingRevives = new Map<
+		string,
+		{ toPid: number; resolve: (result: MeshRemoteReviveResult) => void; timer: NodeJS.Timeout }
+	>();
 	readonly #bridge: AgentsRoomBridge;
 	#remoteInFlight = 0;
 
@@ -158,7 +221,12 @@ export class RoomUnit implements ModuleUnit {
 	}
 
 	busy(): boolean {
-		return this.#forwards.size > 0 || this.#remoteInFlight > 0;
+		return (
+			this.#forwards.size > 0 ||
+			this.#pendingReads.size > 0 ||
+			this.#pendingRevives.size > 0 ||
+			this.#remoteInFlight > 0
+		);
 	}
 
 	listPeers(): MeshPeer[] {
@@ -170,40 +238,31 @@ export class RoomUnit implements ModuleUnit {
 		for (const member of this.#members.values()) emit(member.tunnel, { t: "remote_roster", machines });
 	}
 
+	#resolveInboundTarget(toPid: number | undefined): { member: Member } | { error: string } {
+		if (toPid !== undefined) {
+			const member = this.#members.get(toPid);
+			if (!member) return { error: `No live omp instance with pid ${toPid}.` };
+			return { member };
+		}
+		if (this.#members.size === 1) {
+			const member = this.#members.values().next().value;
+			if (member) return { member };
+		}
+		if (this.#members.size === 0) {
+			return { error: "No live omp instances on this machine." };
+		}
+		const pids = [...this.#members.keys()].sort((a, b) => a - b).join(", ");
+		return {
+			error: `Multiple live omp instances on this machine (${pids}); address a specific PID (<pid>@<machine>).`,
+		};
+	}
+
 	deliverFromFederation(delivery: InboundFederationDelivery): Promise<IrcDeliveryReceipt> {
-		let target: Member | undefined;
-		if (delivery.toPid !== undefined) {
-			target = this.#members.get(delivery.toPid);
-			if (!target) {
-				return Promise.resolve({
-					to: delivery.to,
-					outcome: "failed",
-					error: `No live omp instance with pid ${delivery.toPid}.`,
-				});
-			}
-		} else if (this.#members.size === 1) {
-			target = this.#members.values().next().value;
-		} else if (this.#members.size === 0) {
-			return Promise.resolve({
-				to: delivery.to,
-				outcome: "failed",
-				error: "No live omp instances on this machine.",
-			});
-		} else {
-			const pids = [...this.#members.keys()].sort((a, b) => a - b).join(", ");
-			return Promise.resolve({
-				to: delivery.to,
-				outcome: "failed",
-				error: `Multiple live omp instances on this machine (${pids}); address a specific PID (<pid>@<machine>).`,
-			});
+		const resolved = this.#resolveInboundTarget(delivery.toPid);
+		if ("error" in resolved) {
+			return Promise.resolve({ to: delivery.to, outcome: "failed", error: resolved.error });
 		}
-		if (!target) {
-			return Promise.resolve({
-				to: delivery.to,
-				outcome: "failed",
-				error: "No live omp instances on this machine.",
-			});
-		}
+		const target = resolved.member;
 		const id = crypto.randomUUID();
 		const { promise, resolve } = Promise.withResolvers<IrcDeliveryReceipt>();
 		const timer = setTimeout(
@@ -225,6 +284,56 @@ export class RoomUnit implements ModuleUnit {
 			from: delivery.from,
 			to: delivery.to,
 			body: delivery.body,
+			...(delivery.allowRevive !== undefined ? { allowRevive: delivery.allowRevive } : {}),
+		});
+		return promise;
+	}
+
+	readFromFederation(request: InboundFederationRead): Promise<MeshRemoteReadResult> {
+		const resolved = this.#resolveInboundTarget(request.toPid);
+		if ("error" in resolved) {
+			return Promise.resolve({ ok: false, error: resolved.error });
+		}
+		const target = resolved.member;
+		const id = crypto.randomUUID();
+		const { promise, resolve } = Promise.withResolvers<MeshRemoteReadResult>();
+		const timer = setTimeout(() => {
+			if (this.#pendingReads.delete(id)) {
+				resolve({ ok: false, error: "Remote read timed out waiting for local instance." });
+			}
+		}, RECEIPT_TIMEOUT_MS);
+		timer.unref();
+		this.#pendingReads.set(id, { toPid: target.pid, resolve, timer });
+		emit(target.tunnel, {
+			t: "read_local",
+			id,
+			target: request.target,
+			...(request.segments?.length ? { segments: request.segments } : {}),
+		});
+		return promise;
+	}
+
+	reviveFromFederation(request: InboundFederationRevive): Promise<MeshRemoteReviveResult> {
+		const resolved = this.#resolveInboundTarget(request.toPid);
+		if ("error" in resolved) {
+			return Promise.resolve({ outcome: "failed", error: resolved.error });
+		}
+		const target = resolved.member;
+		const id = crypto.randomUUID();
+		const { promise, resolve } = Promise.withResolvers<MeshRemoteReviveResult>();
+		const timer = setTimeout(() => {
+			if (this.#pendingRevives.delete(id)) {
+				resolve({ outcome: "failed", error: "Remote revive timed out waiting for local instance." });
+			}
+		}, RECEIPT_TIMEOUT_MS);
+		timer.unref();
+		this.#pendingRevives.set(id, { toPid: target.pid, resolve, timer });
+		emit(target.tunnel, {
+			t: "revive_local",
+			id,
+			target: request.target,
+			from: request.from,
+			...(request.reason ? { reason: request.reason } : {}),
 		});
 		return promise;
 	}
@@ -246,6 +355,20 @@ export class RoomUnit implements ModuleUnit {
 					if (forward.toPid === pid)
 						this.#settle(id, { to: forward.to, outcome: "failed", error: `Instance ${pid} left.` });
 					else if (forward.originPid === pid) this.#drop(id);
+				}
+				for (const [id, pending] of this.#pendingReads) {
+					if (pending.toPid === pid) {
+						clearTimeout(pending.timer);
+						this.#pendingReads.delete(id);
+						pending.resolve({ ok: false, error: `Instance ${pid} left.` });
+					}
+				}
+				for (const [id, pending] of this.#pendingRevives) {
+					if (pending.toPid === pid) {
+						clearTimeout(pending.timer);
+						this.#pendingRevives.delete(id);
+						pending.resolve({ outcome: "failed", error: `Instance ${pid} left.` });
+					}
 				}
 				this.#broadcastRoster();
 				this.#bridge.notifyLocalRosterChanged();
@@ -357,6 +480,111 @@ export class RoomUnit implements ModuleUnit {
 					});
 				return;
 			}
+			case "read_remote": {
+				const federation = this.#bridge.federation;
+				if (!federation) {
+					emit(member.tunnel, {
+						t: "read_result",
+						id: message.id,
+						result: {
+							ok: false,
+							error: "Federation is not running on this daemon. Start it with `omp federation start`.",
+						},
+					});
+					return;
+				}
+				this.#remoteInFlight++;
+				void federation
+					.readRemote({
+						originPid: member.pid,
+						machine: message.machine,
+						toPid: message.toPid,
+						target: message.target,
+						segments: message.segments,
+					})
+					.then(
+						result => {
+							if (this.#members.get(member.pid) === member) {
+								emit(member.tunnel, { t: "read_result", id: message.id, result });
+							}
+						},
+						error => {
+							if (this.#members.get(member.pid) === member) {
+								emit(member.tunnel, {
+									t: "read_result",
+									id: message.id,
+									result: { ok: false, error: error instanceof Error ? error.message : String(error) },
+								});
+							}
+						},
+					)
+					.finally(() => {
+						this.#remoteInFlight = Math.max(0, this.#remoteInFlight - 1);
+					});
+				return;
+			}
+			case "read_result": {
+				const pending = this.#pendingReads.get(message.id);
+				if (pending?.toPid === member.pid) {
+					clearTimeout(pending.timer);
+					this.#pendingReads.delete(message.id);
+					pending.resolve(message.result);
+				}
+				return;
+			}
+			case "revive_remote": {
+				const federation = this.#bridge.federation;
+				if (!federation) {
+					emit(member.tunnel, {
+						t: "revive_result",
+						id: message.id,
+						result: {
+							outcome: "failed",
+							error: "Federation is not running on this daemon. Start it with `omp federation start`.",
+						},
+					});
+					return;
+				}
+				this.#remoteInFlight++;
+				void federation
+					.reviveRemote({
+						originPid: member.pid,
+						machine: message.machine,
+						toPid: message.toPid,
+						target: message.target,
+						from: message.from,
+						reason: message.reason,
+					})
+					.then(
+						result => {
+							if (this.#members.get(member.pid) === member) {
+								emit(member.tunnel, { t: "revive_result", id: message.id, result });
+							}
+						},
+						error => {
+							if (this.#members.get(member.pid) === member) {
+								emit(member.tunnel, {
+									t: "revive_result",
+									id: message.id,
+									result: { outcome: "failed", error: error instanceof Error ? error.message : String(error) },
+								});
+							}
+						},
+					)
+					.finally(() => {
+						this.#remoteInFlight = Math.max(0, this.#remoteInFlight - 1);
+					});
+				return;
+			}
+			case "revive_result": {
+				const pending = this.#pendingRevives.get(message.id);
+				if (pending?.toPid === member.pid) {
+					clearTimeout(pending.timer);
+					this.#pendingRevives.delete(message.id);
+					pending.resolve(message.result);
+				}
+				return;
+			}
 			case "receipt": {
 				const forward = this.#forwards.get(message.id);
 				// Only the recipient may answer its delivery.
@@ -400,6 +628,16 @@ export class RoomUnit implements ModuleUnit {
 		for (const id of [...this.#forwards.keys()]) {
 			const forward = this.#drop(id);
 			forward?.resolve?.({ to: forward.to, outcome: "failed", error: "Agent mesh stopped." });
+		}
+		for (const [id, pending] of this.#pendingReads) {
+			clearTimeout(pending.timer);
+			this.#pendingReads.delete(id);
+			pending.resolve({ ok: false, error: "Agent mesh stopped." });
+		}
+		for (const [id, pending] of this.#pendingRevives) {
+			clearTimeout(pending.timer);
+			this.#pendingRevives.delete(id);
+			pending.resolve({ outcome: "failed", error: "Agent mesh stopped." });
 		}
 		for (const member of this.#members.values()) member.tunnel.close();
 		this.#members.clear();

@@ -80,7 +80,7 @@ describe("federation identity", () => {
 		validateIdentity(identity);
 		expect(identity.envelopePublicKey).toHaveLength(43);
 		expect(identity.transportCertificate).toContain("BEGIN CERTIFICATE");
-		expect(identity.capabilities).toEqual(["presence", "message"]);
+		expect(identity.capabilities).toEqual(["presence", "message", "revive"]);
 		const loaded = await makeIdentity(directory, "one");
 		expect(loaded.machineUuid).toBe(identity.machineUuid);
 		expect(loaded.envelopePublicKey).toBe(identity.envelopePublicKey);

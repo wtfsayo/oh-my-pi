@@ -31,6 +31,7 @@ export class FrameChannel {
 		this.#closeGraceMs = options.closeGraceMs ?? CLOSE_GRACE_MS;
 		socket.on("data", (chunk: Buffer) => this.#onData(chunk));
 		socket.on("error", error => this.#fail(error));
+		socket.resume();
 		socket.on("close", () => {
 			this.#closed = true;
 			clearTimeout(this.#closeTimer);

@@ -6,6 +6,7 @@ import {
 	type Server,
 	type Socket,
 } from "node:net";
+import type { Duplex } from "node:stream";
 import { connect as connectTls, createServer as createTlsServer, type TLSSocket } from "node:tls";
 import { WakeBudget } from "../wake-budget";
 import { FrameChannel } from "./frames";
@@ -30,21 +31,31 @@ import {
 	FEDERATION_PROTOCOL,
 	isWildcardHost,
 	machineAliasSlug,
-	MESSAGE_TTL_MS,
 	MAX_MESSAGE_BODY_BYTES,
+	MAX_READ_CHUNK_BYTES,
+	MAX_REMOTE_READ_BYTES,
+	MESSAGE_TTL_MS,
+	PAIRING_WINDOW_MS,
 	parseEndpoint,
 	parsePairMessage,
-	PAIRING_WINDOW_MS,
 	PRESENCE_HEARTBEAT_MS,
 	PRESENCE_TTL_MS,
 	randomBase64Url,
+	READ_TTL_MS,
+	REVIVE_TTL_MS,
 	sanitizeSafeText,
+	sliceUtf8Chunks,
 	type AgentMessage,
 	type AgentMessageReceipt,
+	type AgentReadChunk,
+	type AgentReadRequest,
+	type AgentReviveReceipt,
+	type AgentReviveRequest,
 	type Endpoint,
 	type EndpointProbe,
 	type EndpointUpdate,
 	type EndpointUpdateAck,
+	type MessageOutcome,
 	type PairCommit,
 	type PairConfirm,
 	type PairIdentity,
@@ -54,10 +65,11 @@ import {
 	type PairTranscript,
 	type PairTransportChallenge,
 	type PairTransportProof,
-	type MessageOutcome,
 	type Presence,
 	type PresenceAgent,
+	type ReviveOutcome,
 } from "./protocol";
+import type { FederationRelayClient, RelayTransportMode, RelayTunnelKind } from "./relay";
 import { assertNoActiveKeyConflict, PeerStore, type ActivePeer, type PendingPeer } from "./store";
 
 /** The pairing a transport proof or commit is bound to. */
@@ -87,6 +99,8 @@ export interface IncomingAgentMessage {
 	from: string;
 	to: string;
 	body: string;
+	/** Whether the peer holds `acl.revive`; false forbids implicit revival on parked/aborted recipients. */
+	allowRevive: boolean;
 }
 
 export interface MessageDeliveryResult {
@@ -94,12 +108,53 @@ export interface MessageDeliveryResult {
 	error?: string;
 }
 
+export interface IncomingAgentRead {
+	requestId: string;
+	senderMachineUuid: string;
+	target: string;
+	segments?: string[];
+}
+
+export interface AgentReadResult {
+	content: string;
+	contentType: string;
+	notes?: string[];
+}
+
+export interface RemoteReadOptions {
+	segments?: string[];
+	/** Invoked synchronously as each verified signed chunk arrives over mTLS. */
+	onChunk?: (chunk: string, seq: number, done: boolean) => void;
+}
+
+export interface IncomingAgentRevive {
+	requestId: string;
+	senderMachineUuid: string;
+	target: string;
+	from: string;
+	reason?: string;
+}
+
+export interface AgentReviveResult {
+	outcome: ReviveOutcome;
+	status?: string;
+	error?: string;
+}
+
+export type FederationTransportKind = "direct" | "holepunch" | "relay";
+
 export interface FederationServiceOptions {
 	stateDir: string;
 	identity: IdentityMaterial;
 	agents?: () => PresenceAgent[] | Promise<PresenceAgent[]>;
 	/** Local delivery boundary, normally OMP IrcBus. No handler means messages fail closed. */
 	messageHandler?: (message: IncomingAgentMessage) => Promise<MessageDeliveryResult>;
+	/** Local read boundary for streaming remote transcript/output reads. Fail closed if omitted. */
+	readHandler?: (request: IncomingAgentRead) => Promise<AgentReadResult>;
+	/** Local revive boundary for parked/aborted agents. Fail closed if omitted. */
+	reviveHandler?: (request: IncomingAgentRevive) => Promise<AgentReviveResult>;
+	/** Optional WAN rendezvous & zero-knowledge relay client for NAT hole-punching and relay fallback. */
+	relayClient?: FederationRelayClient;
 	logger?: FederationLogger;
 	store?: PeerStore;
 	/** Local pairing listener address; defaults to `identity.listenEndpoint`. Federation binds on port + 1. */
@@ -158,6 +213,7 @@ export interface FederationRoster {
 		pairedAt: number;
 		lastSeenAt?: number;
 		online: boolean;
+		lastTransport?: FederationTransportKind;
 		acl: ActivePeer["acl"];
 		agents: RemoteAgent[];
 	}>;
@@ -210,10 +266,19 @@ const SAFE_PAIR_ERROR_MESSAGES: ReadonlySet<string> = new Set([
 	"Invalid presence signature",
 	"Presence replay detected",
 	"Plaintext listener only accepts pair_start and pair_confirm",
-	"Expected transport challenge, presence, message, or endpoint frame",
+	"Expected transport challenge, presence, message, read, revive, or endpoint frame",
 	"Endpoint update is expired or has an invalid validity window",
 	"Invalid endpoint update signature",
 	"Stale endpoint update sequence",
+	"Read recipient machine mismatch",
+	"Read request is expired or has an invalid validity window",
+	"Invalid read request signature",
+	"Revive ACL is disabled for this peer",
+	"Revive capability is not enabled on both peers",
+	"Revive recipient machine mismatch",
+	"Revive request is expired or has an invalid validity window",
+	"Invalid revive request signature",
+	"Revive request replay detected",
 ]);
 
 const GENERIC_PAIR_ERROR_MESSAGES: Record<string, string> = {
@@ -257,6 +322,26 @@ function agentMessagePayload(message: AgentMessage): Omit<AgentMessage, "signatu
 }
 
 function agentMessageReceiptPayload(receipt: AgentMessageReceipt): Omit<AgentMessageReceipt, "signature"> {
+	const { signature: _signature, ...payload } = receipt;
+	return payload;
+}
+
+function agentReadRequestPayload(request: AgentReadRequest): Omit<AgentReadRequest, "signature"> {
+	const { signature: _signature, ...payload } = request;
+	return payload;
+}
+
+function agentReadChunkPayload(chunk: AgentReadChunk): Omit<AgentReadChunk, "signature"> {
+	const { signature: _signature, ...payload } = chunk;
+	return payload;
+}
+
+function agentReviveRequestPayload(request: AgentReviveRequest): Omit<AgentReviveRequest, "signature"> {
+	const { signature: _signature, ...payload } = request;
+	return payload;
+}
+
+function agentReviveReceiptPayload(receipt: AgentReviveReceipt): Omit<AgentReviveReceipt, "signature"> {
 	const { signature: _signature, ...payload } = receipt;
 	return payload;
 }
@@ -306,6 +391,9 @@ export class FederationService {
 	#pairingStarts: number[] = [];
 	#wakes = new WakeBudget<string>();
 	#rosterListeners = new Set<() => void>();
+	#relayClient: FederationRelayClient | undefined;
+	#lastTransportByPeer = new Map<string, FederationTransportKind>();
+	#directFailedUntilByPeer = new Map<string, number>();
 	#started = false;
 
 	constructor(options: FederationServiceOptions, store: PeerStore) {
@@ -327,6 +415,7 @@ export class FederationService {
 				: derivedFederationEndpoint(formatEndpoint(this.#bindPairingEndpoint));
 		this.#pairingEndpoint = { host: this.#advertiseHost, port: this.#bindPairingEndpoint.port };
 		this.#federationEndpoint = { host: this.#advertiseHost, port: this.#bindFederationEndpoint.port };
+		this.#relayClient = options.relayClient;
 	}
 
 	static async create(options: FederationServiceOptions): Promise<FederationService> {
@@ -348,6 +437,47 @@ export class FederationService {
 
 	get started(): boolean {
 		return this.#started;
+	}
+
+	get relayClient(): FederationRelayClient | undefined {
+		return this.#relayClient;
+	}
+
+	/** Last transport mode used to reach a peer (`direct`, `holepunch`, or `relay`). */
+	lastTransportForPeer(machineUuid: string): FederationTransportKind | undefined {
+		return this.#lastTransportByPeer.get(machineUuid);
+	}
+
+	/** Attach or swap a WAN relay client while running. */
+	setRelayClient(client: FederationRelayClient | undefined): void {
+		if (this.#relayClient && this.#relayClient !== client) {
+			this.#relayClient.setIncomingTunnelHandler(undefined);
+		}
+		this.#relayClient = client;
+		if (client && this.#started) {
+			client.setIncomingTunnelHandler((stream, kind, transport) => {
+				this.acceptIncomingTunnel(stream, kind, transport);
+			});
+		}
+	}
+
+	/** Accept an inbound WAN hole-punched or relayed Duplex stream into the pairing or pinned-mTLS server. */
+	acceptIncomingTunnel(stream: Duplex, kind: RelayTunnelKind, _transport: RelayTransportMode): void {
+		if (!this.#started) {
+			stream.destroy();
+			return;
+		}
+		if (kind === "pairing") {
+			this.#track(stream as unknown as Socket, "pairing", () =>
+				this.#handlePairingSocket(stream as unknown as Socket),
+			);
+			return;
+		}
+		if (!this.#federationServer) {
+			stream.destroy();
+			return;
+		}
+		this.#federationServer.emit("connection", stream);
 	}
 
 	/** Subscribe to roster changes (activation, presence, ACL updates, endpoint updates, peer removal). */
@@ -421,6 +551,11 @@ export class FederationService {
 		this.#federationEndpoint = { host: this.#advertiseHost, port: this.#address(federationServer).port };
 		this.#identity = { ...this.#identity, listenEndpoint: formatEndpoint(this.#pairingEndpoint) };
 		this.#started = true;
+		if (this.#relayClient) {
+			this.#relayClient.setIncomingTunnelHandler((stream, kind, transport) => {
+				this.acceptIncomingTunnel(stream, kind, transport);
+			});
+		}
 		this.#presenceTimer = setInterval(() => void this.broadcastPresence(), PRESENCE_HEARTBEAT_MS);
 		this.#presenceTimer.unref();
 		this.#options.logger?.info?.("OMP federation listening", {
@@ -431,6 +566,7 @@ export class FederationService {
 
 	async stop(): Promise<void> {
 		this.#started = false;
+		this.#relayClient?.setIncomingTunnelHandler(undefined);
 		if (this.#presenceTimer) clearInterval(this.#presenceTimer);
 		this.#presenceTimer = undefined;
 		for (const socket of this.#sockets) socket.destroy();
@@ -465,10 +601,15 @@ export class FederationService {
 		return this.#pendingApproval(updated);
 	}
 
-	/** Start pairing and return the fingerprint for local verification; Confirm is a separate explicit step. */
+	/**
+	 * Start pairing and return the fingerprint for local verification; Confirm is a separate explicit step.
+	 * Accepts either `host:port` (direct TCP) or `relay:<machineUuid>` (zero-knowledge relay pairing).
+	 */
 	async requestPair(endpointText: string): Promise<PendingApproval> {
 		this.#requireStarted();
-		const endpoint = parseEndpoint(endpointText);
+		const relayMatch = /^relay:([A-Za-z0-9_-]{16,64})$/.exec(endpointText.trim());
+		const endpoint = relayMatch ? undefined : parseEndpoint(endpointText);
+		const relayTargetUuid = relayMatch?.[1];
 		const pairingId = randomBase64Url(16);
 		const initiatorNonce = randomBase64Url(16);
 		const start: PairStart = {
@@ -477,7 +618,7 @@ export class FederationService {
 			initiatorNonce,
 			initiator: this.identity,
 		};
-		const rawResponse = await this.#pairingRequest(endpoint, start);
+		const rawResponse = await this.#pairingRequest(endpoint, start, relayTargetUuid);
 		const response = parsePairMessage(rawResponse);
 		if (response.kind === "pair_error") throw new Error(`${response.code}: ${response.message}`);
 		if (response.kind !== "pair_response") throw new Error("Expected pair_response");
@@ -538,7 +679,11 @@ export class FederationService {
 				),
 			};
 			const response = parsePairMessage(
-				await this.#pairingRequest(parseEndpoint(pending.transcript.responder.listenEndpoint), confirm),
+				await this.#pairingRequest(
+					parseEndpoint(pending.transcript.responder.listenEndpoint),
+					confirm,
+					pending.transcript.responder.machineUuid,
+				),
 			);
 			if (response.kind === "pair_error") throw new Error(`${response.code}: ${response.message}`);
 			if (
@@ -580,6 +725,9 @@ export class FederationService {
 					pairedAt: peer.pairedAt,
 					lastSeenAt: peer.lastSeenAt,
 					online,
+					...(this.#lastTransportByPeer.has(peer.machineUuid)
+						? { lastTransport: this.#lastTransportByPeer.get(peer.machineUuid) }
+						: {}),
 					acl: peer.acl,
 					agents:
 						online && presence ? presence.agents.map(agent => this.#remoteAgent(peer.machineUuid, agent)) : [],
@@ -657,6 +805,7 @@ export class FederationService {
 			}
 			this.#verifyEndpointUpdate(peer, response);
 			await this.#store.updateActiveEndpoint(peer.machineUuid, response.listenEndpoint, response.endpointSeq);
+			this.#directFailedUntilByPeer.delete(peer.machineUuid);
 			this.#emitRosterChange();
 			return true;
 		} finally {
@@ -725,6 +874,185 @@ export class FederationService {
 			// Only a verified, non-failed delivery marks the peer as messaged, so an
 			// operator typing here cannot reset a budget a failed send never earned.
 			if (response.outcome !== "failed") this.#wakes.sent(machineUuid);
+			return response;
+		} finally {
+			channel.destroy();
+		}
+	}
+
+	/**
+	 * Stream a remote agent's output/transcript over pinned mTLS in signed chunks (<=32 KiB each,
+	 * up to 2 MiB total). Gated by `acl.message` + `"message"` capability on both peers.
+	 */
+	async readRemoteAgent(
+		machineUuid: string,
+		target: string,
+		options: RemoteReadOptions = {},
+	): Promise<AgentReadResult> {
+		this.#requireStarted();
+		expectSafeText(target, "read target", 256);
+		const segments = options.segments?.length ? options.segments : undefined;
+		if (segments) {
+			if (segments.length > 16) throw new Error("Too many JSON path segments");
+			for (const segment of segments) expectSafeText(segment, "read segment", 128);
+		}
+		const peer = this.#store.getActive(machineUuid);
+		if (!peer) throw new Error("Unknown active peer");
+		if (!peer.identity.capabilities.includes("message")) {
+			throw new Error("Peer does not advertise message capability");
+		}
+		if (!peer.acl.message) throw new Error("Message ACL is disabled for this peer");
+		const sentAt = Date.now();
+		const requestId = randomBase64Url(16);
+		const unsigned: Omit<AgentReadRequest, "signature"> = {
+			kind: "agent_read_request",
+			requestId,
+			senderMachineUuid: this.#identity.machineUuid,
+			recipientMachineUuid: peer.machineUuid,
+			target,
+			...(segments ? { segments } : {}),
+			sentAt,
+			expiresAt: sentAt + READ_TTL_MS,
+		};
+		const request: AgentReadRequest = {
+			...unsigned,
+			signature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.readRequest, unsigned),
+		};
+		const { channel } = await this.#connectTls(
+			derivedFederationEndpoint(peer.identity.listenEndpoint),
+			peer.identity,
+			this.#options.timeouts?.messageResponseMs ?? MESSAGE_RESPONSE_TIMEOUT_MS,
+		);
+		try {
+			channel.write(request);
+			let expectedSeq = 1;
+			let totalBytes = 0;
+			let contentType = "text/markdown";
+			let notes: string[] | undefined;
+			const parts: string[] = [];
+
+			for (;;) {
+				const frame = parsePairMessage(await channel.read());
+				if (frame.kind === "pair_error") throw new Error(`${frame.code}: ${frame.message}`);
+				if (frame.kind !== "agent_read_chunk") throw new Error("Expected agent_read_chunk");
+				if (
+					frame.requestId !== requestId ||
+					frame.senderMachineUuid !== peer.machineUuid ||
+					frame.recipientMachineUuid !== this.#identity.machineUuid ||
+					frame.seq !== expectedSeq ||
+					frame.signedAt > Date.now() + 30_000
+				) {
+					throw new Error("Read chunk binding or sequence mismatch");
+				}
+				if (
+					!verifyEnvelope(
+						peer.identity.envelopePublicKey,
+						DOMAINS.readChunk,
+						agentReadChunkPayload(frame),
+						frame.signature,
+					)
+				) {
+					throw new Error("Invalid read chunk signature");
+				}
+				if (frame.error) {
+					throw new Error(frame.error);
+				}
+				if (frame.seq === 1) {
+					if (frame.contentType) contentType = frame.contentType;
+					if (frame.notes) notes = frame.notes;
+				}
+				totalBytes += Buffer.byteLength(frame.chunk, "utf8");
+				if (totalBytes > MAX_REMOTE_READ_BYTES) {
+					throw new Error(`Remote read exceeded maximum size of ${MAX_REMOTE_READ_BYTES} bytes`);
+				}
+				parts.push(frame.chunk);
+				options.onChunk?.(frame.chunk, frame.seq, frame.done);
+				expectedSeq++;
+				if (frame.done) {
+					channel.end();
+					return {
+						content: parts.join(""),
+						contentType,
+						...(notes ? { notes } : {}),
+					};
+				}
+			}
+		} finally {
+			channel.destroy();
+		}
+	}
+
+	/**
+	 * Request revival of a parked or aborted agent on a paired remote machine.
+	 * Strictly gated by `acl.revive` AND the `"revive"` capability on both peers.
+	 */
+	async reviveRemoteAgent(
+		machineUuid: string,
+		target: string,
+		from: string,
+		reason?: string,
+	): Promise<AgentReviveReceipt> {
+		this.#requireStarted();
+		expectSafeText(target, "revive target", 256);
+		expectSafeText(from, "revive sender", 256);
+		const safeReason = reason?.trim() ? expectSafeText(reason.trim(), "revive reason", 256) : undefined;
+		if (!this.#identity.capabilities.includes("revive")) {
+			throw new Error("Local identity does not advertise revive capability");
+		}
+		const peer = this.#store.getActive(machineUuid);
+		if (!peer) throw new Error("Unknown active peer");
+		if (!peer.identity.capabilities.includes("revive")) {
+			throw new Error("Peer does not advertise revive capability");
+		}
+		if (!peer.acl.revive) throw new Error("Revive ACL is disabled for this peer");
+		const sentAt = Date.now();
+		const requestId = randomBase64Url(16);
+		const unsigned: Omit<AgentReviveRequest, "signature"> = {
+			kind: "agent_revive_request",
+			requestId,
+			senderMachineUuid: this.#identity.machineUuid,
+			recipientMachineUuid: peer.machineUuid,
+			target,
+			from,
+			...(safeReason ? { reason: safeReason } : {}),
+			sentAt,
+			expiresAt: sentAt + REVIVE_TTL_MS,
+		};
+		const request: AgentReviveRequest = {
+			...unsigned,
+			signature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.reviveRequest, unsigned),
+		};
+		const { channel } = await this.#connectTls(
+			derivedFederationEndpoint(peer.identity.listenEndpoint),
+			peer.identity,
+			this.#options.timeouts?.messageResponseMs ?? MESSAGE_RESPONSE_TIMEOUT_MS,
+		);
+		try {
+			channel.write(request);
+			const response = parsePairMessage(await channel.read());
+			if (response.kind === "pair_error") throw new Error(`${response.code}: ${response.message}`);
+			if (response.kind !== "agent_revive_receipt") throw new Error("Expected agent_revive_receipt");
+			if (
+				response.requestId !== requestId ||
+				response.senderMachineUuid !== this.#identity.machineUuid ||
+				response.recipientMachineUuid !== peer.machineUuid ||
+				response.target !== target ||
+				response.signedAt > Date.now() + 30_000
+			) {
+				throw new Error("Revive receipt binding mismatch");
+			}
+			if (
+				!verifyEnvelope(
+					peer.identity.envelopePublicKey,
+					DOMAINS.reviveReceipt,
+					agentReviveReceiptPayload(response),
+					response.signature,
+				)
+			) {
+				throw new Error("Invalid revive receipt signature");
+			}
+			if (response.outcome !== "failed") this.#wakes.sent(machineUuid);
+			channel.end();
 			return response;
 		} finally {
 			channel.destroy();
@@ -993,8 +1321,12 @@ export class FederationService {
 		let pairingId: string | undefined;
 		try {
 			const message = parsePairMessage(await channel.read());
-			// Message handlers may wake a model; give them the full response budget.
-			if (message.kind === "message") {
+			// Message, read, and revive handlers may stream or rebuild sessions; give them the full response budget.
+			if (
+				message.kind === "message" ||
+				message.kind === "agent_read_request" ||
+				message.kind === "agent_revive_request"
+			) {
 				this.#setDeadline(
 					socket,
 					this.#options.timeouts?.messageResponseMs ?? MESSAGE_RESPONSE_TIMEOUT_MS,
@@ -1009,6 +1341,10 @@ export class FederationService {
 				channel.end();
 			} else if (message.kind === "message") {
 				await this.#handleAgentMessage(socket, channel, message);
+			} else if (message.kind === "agent_read_request") {
+				await this.#handleAgentReadRequest(socket, channel, message);
+			} else if (message.kind === "agent_revive_request") {
+				await this.#handleAgentReviveRequest(socket, channel, message);
 			} else if (message.kind === "endpoint_update") {
 				await this.#handleEndpointUpdate(socket, channel, message);
 			} else if (message.kind === "endpoint_probe") {
@@ -1017,7 +1353,7 @@ export class FederationService {
 				channel.write(
 					pairError(
 						"unexpected_message",
-						new Error("Expected transport challenge, presence, message, or endpoint frame"),
+						new Error("Expected transport challenge, presence, message, read, revive, or endpoint frame"),
 					),
 				);
 				channel.end();
@@ -1303,6 +1639,7 @@ export class FederationService {
 				from: message.from,
 				to: message.to,
 				body: message.body,
+				allowRevive: active.acl.revive && active.identity.capabilities.includes("revive"),
 			})) ?? { outcome: "failed", error: "No local message handler is configured" };
 			if (
 				result.outcome !== "injected" &&
@@ -1331,6 +1668,182 @@ export class FederationService {
 			...unsigned,
 			signature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.messageReceipt, unsigned),
 		} satisfies AgentMessageReceipt);
+		channel.end();
+	}
+
+	async #handleAgentReadRequest(socket: TLSSocket, channel: FrameChannel, request: AgentReadRequest): Promise<void> {
+		const active = this.#authenticateActivePeer(socket);
+		if (request.senderMachineUuid !== active.machineUuid) throw new Error("Unauthenticated peer");
+		if (!active.identity.capabilities.includes("message")) {
+			throw new Error("Peer does not advertise message capability");
+		}
+		if (!active.acl.message) throw new Error("Message ACL is disabled for this peer");
+		if (request.recipientMachineUuid !== this.#identity.machineUuid) {
+			throw new Error("Read recipient machine mismatch");
+		}
+		const now = Date.now();
+		if (
+			request.expiresAt <= now ||
+			request.sentAt > now + 30_000 ||
+			request.expiresAt - request.sentAt > READ_TTL_MS
+		) {
+			throw new Error("Read request is expired or has an invalid validity window");
+		}
+		if (
+			!verifyEnvelope(
+				active.identity.envelopePublicKey,
+				DOMAINS.readRequest,
+				agentReadRequestPayload(request),
+				request.signature,
+			)
+		) {
+			throw new Error("Invalid read request signature");
+		}
+
+		const sendErrorChunk = (errorText: string): void => {
+			const safeErr = sanitizeSafeText(errorText, 512) || "Remote read failed";
+			const unsigned: Omit<AgentReadChunk, "signature"> = {
+				kind: "agent_read_chunk",
+				requestId: request.requestId,
+				senderMachineUuid: this.#identity.machineUuid,
+				recipientMachineUuid: request.senderMachineUuid,
+				seq: 1,
+				done: true,
+				chunk: "",
+				error: safeErr,
+				signedAt: Date.now(),
+			};
+			channel.write({
+				...unsigned,
+				signature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.readChunk, unsigned),
+			} satisfies AgentReadChunk);
+			channel.end();
+		};
+
+		if (!this.#options.readHandler) {
+			sendErrorChunk("No local read handler is configured");
+			return;
+		}
+		let result: AgentReadResult;
+		try {
+			result = await this.#options.readHandler({
+				requestId: request.requestId,
+				senderMachineUuid: request.senderMachineUuid,
+				target: request.target,
+				...(request.segments ? { segments: request.segments } : {}),
+			});
+		} catch (error) {
+			sendErrorChunk(messageOf(error));
+			return;
+		}
+		if (Buffer.byteLength(result.content, "utf8") > MAX_REMOTE_READ_BYTES) {
+			sendErrorChunk(`Remote output exceeds maximum size of ${MAX_REMOTE_READ_BYTES} bytes`);
+			return;
+		}
+		const safeContentType = sanitizeSafeText(result.contentType || "text/markdown", 128) || "text/markdown";
+		const safeNotes = result.notes
+			?.map(note => sanitizeSafeText(note, 256))
+			.filter(Boolean)
+			.slice(0, 16);
+		const chunks = sliceUtf8Chunks(result.content, MAX_READ_CHUNK_BYTES);
+		for (let index = 0; index < chunks.length; index++) {
+			const seq = index + 1;
+			const done = index === chunks.length - 1;
+			const unsigned: Omit<AgentReadChunk, "signature"> = {
+				kind: "agent_read_chunk",
+				requestId: request.requestId,
+				senderMachineUuid: this.#identity.machineUuid,
+				recipientMachineUuid: request.senderMachineUuid,
+				seq,
+				done,
+				...(seq === 1 ? { contentType: safeContentType } : {}),
+				...(seq === 1 && safeNotes && safeNotes.length > 0 ? { notes: safeNotes } : {}),
+				chunk: chunks[index],
+				signedAt: Date.now(),
+			};
+			channel.write({
+				...unsigned,
+				signature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.readChunk, unsigned),
+			} satisfies AgentReadChunk);
+		}
+		channel.end();
+	}
+
+	async #handleAgentReviveRequest(
+		socket: TLSSocket,
+		channel: FrameChannel,
+		request: AgentReviveRequest,
+	): Promise<void> {
+		const active = this.#authenticateActivePeer(socket);
+		if (request.senderMachineUuid !== active.machineUuid) throw new Error("Unauthenticated peer");
+		if (!this.#identity.capabilities.includes("revive") || !active.identity.capabilities.includes("revive")) {
+			throw new Error("Revive capability is not enabled on both peers");
+		}
+		if (!active.acl.revive) throw new Error("Revive ACL is disabled for this peer");
+		if (request.recipientMachineUuid !== this.#identity.machineUuid) {
+			throw new Error("Revive recipient machine mismatch");
+		}
+		const now = Date.now();
+		if (
+			request.expiresAt <= now ||
+			request.sentAt > now + 30_000 ||
+			request.expiresAt - request.sentAt > REVIVE_TTL_MS
+		) {
+			throw new Error("Revive request is expired or has an invalid validity window");
+		}
+		if (
+			!verifyEnvelope(
+				active.identity.envelopePublicKey,
+				DOMAINS.reviveRequest,
+				agentReviveRequestPayload(request),
+				request.signature,
+			)
+		) {
+			throw new Error("Invalid revive request signature");
+		}
+		const replayId = `revive:${request.requestId}`;
+		if (this.#store.hasSeenMessage(request.senderMachineUuid, replayId, now)) {
+			throw new Error("Revive request replay detected");
+		}
+		if (!this.#wakes.spend(request.senderMachineUuid)) {
+			throw new Error("Message wake budget exhausted for this peer");
+		}
+		if (!(await this.#store.recordMessage(request.senderMachineUuid, replayId, request.expiresAt, now))) {
+			throw new Error("Revive request replay detected");
+		}
+
+		let result: AgentReviveResult;
+		try {
+			result = (await this.#options.reviveHandler?.({
+				requestId: request.requestId,
+				senderMachineUuid: request.senderMachineUuid,
+				target: request.target,
+				from: request.from,
+				...(request.reason ? { reason: request.reason } : {}),
+			})) ?? { outcome: "failed", error: "No local revive handler is configured" };
+			if (result.outcome !== "revived" && result.outcome !== "already_live" && result.outcome !== "failed") {
+				result = { outcome: "failed", error: "Local revive handler returned an invalid outcome" };
+			}
+		} catch (error) {
+			result = { outcome: "failed", error: messageOf(error) };
+		}
+		const receiptError = result.error ? sanitizeSafeText(result.error, 512) || "Revive failed" : undefined;
+		const receiptStatus = result.status ? sanitizeSafeText(result.status, 64) || undefined : undefined;
+		const unsigned: Omit<AgentReviveReceipt, "signature"> = {
+			kind: "agent_revive_receipt",
+			requestId: request.requestId,
+			senderMachineUuid: request.senderMachineUuid,
+			recipientMachineUuid: request.recipientMachineUuid,
+			target: request.target,
+			outcome: result.outcome,
+			...(receiptStatus ? { status: receiptStatus } : {}),
+			...(receiptError ? { error: receiptError } : {}),
+			signedAt: Date.now(),
+		};
+		channel.write({
+			...unsigned,
+			signature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.reviveReceipt, unsigned),
+		} satisfies AgentReviveReceipt);
 		channel.end();
 	}
 
@@ -1369,6 +1882,7 @@ export class FederationService {
 		const active = this.#authenticateActivePeer(socket);
 		this.#verifyEndpointUpdate(active, update);
 		await this.#store.updateActiveEndpoint(active.machineUuid, update.listenEndpoint, update.endpointSeq);
+		this.#directFailedUntilByPeer.delete(active.machineUuid);
 		const unsigned: Omit<EndpointUpdateAck, "signature"> = {
 			kind: "endpoint_update_ack",
 			machineUuid: this.#identity.machineUuid,
@@ -1393,31 +1907,65 @@ export class FederationService {
 		channel.end();
 	}
 
-	async #pairingRequest(endpoint: Endpoint, message: PairMessage): Promise<unknown> {
-		const socket = connectTcp({ host: endpoint.host, port: endpoint.port });
-		this.#rememberSocket(socket);
-		this.#setDeadline(socket, this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS, "Pairing request timed out");
-		const channel = new FrameChannel(socket, { closeGraceMs: this.#options.timeouts?.closeGraceMs });
-		try {
-			await this.#waitForConnect(socket, "connect");
-			channel.write(message);
-			const response = await channel.read();
-			channel.end();
-			return response;
-		} finally {
-			channel.destroy();
+	async #pairingRequest(
+		endpoint: Endpoint | undefined,
+		message: PairMessage,
+		relayTargetUuid?: string,
+	): Promise<unknown> {
+		const connectMs = this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS;
+		const runOverSocket = async (socket: Socket, alreadyConnected: boolean): Promise<unknown> => {
+			this.#rememberSocket(socket);
+			this.#setDeadline(socket, connectMs, "Pairing request timed out");
+			const channel = new FrameChannel(socket, { closeGraceMs: this.#options.timeouts?.closeGraceMs });
+			try {
+				if (!alreadyConnected) await this.#waitForConnect(socket, "connect");
+				channel.write(message);
+				const response = await channel.read();
+				channel.end();
+				return response;
+			} finally {
+				channel.destroy();
+			}
+		};
+
+		const skipDirect =
+			Boolean(relayTargetUuid && this.#relayClient?.connected) &&
+			Date.now() < (this.#directFailedUntilByPeer.get(relayTargetUuid!) ?? 0);
+		if (endpoint && !skipDirect) {
+			const directMs = this.#relayClient?.connected && relayTargetUuid ? Math.min(connectMs, 1_000) : connectMs;
+			const socket = connectTcp({ host: endpoint.host, port: endpoint.port });
+			this.#rememberSocket(socket);
+			this.#setDeadline(socket, directMs, "Pairing request timed out");
+			const channel = new FrameChannel(socket, { closeGraceMs: this.#options.timeouts?.closeGraceMs });
+			try {
+				await this.#waitForConnect(socket, "connect");
+				this.#setDeadline(socket, connectMs, "Pairing request timed out");
+				channel.write(message);
+				const response = await channel.read();
+				channel.end();
+				return response;
+			} catch (directError) {
+				channel.destroy();
+				if (!this.#relayClient?.connected || !relayTargetUuid) throw directError;
+				this.#directFailedUntilByPeer.set(relayTargetUuid, Date.now() + 30_000);
+			}
 		}
+
+		if (!this.#relayClient?.connected || !relayTargetUuid) {
+			throw new Error("Relay pairing requires a connected relay client and target machine UUID");
+		}
+		const relayedSocket = await this.#relayClient.connectViaRelay(relayTargetUuid, "pairing", connectMs);
+		return runOverSocket(relayedSocket, true);
 	}
 
-	async #connectTls(
-		endpoint: Endpoint,
+	async #connectTlsOverStream(
+		stream: Duplex,
 		expectedIdentity: PairIdentity,
+		connectMs: number,
 		responseTimeoutMs?: number,
 	): Promise<{ socket: TLSSocket; channel: FrameChannel }> {
-		const connectMs = this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS;
 		const socket = connectTls({
-			host: endpoint.host,
-			port: endpoint.port,
+			socket: stream as unknown as Socket,
 			key: this.#identity.transportPrivateKeyPem,
 			cert: this.#identity.transportCertificate,
 			rejectUnauthorized: false,
@@ -1434,8 +1982,76 @@ export class FederationService {
 			return { socket, channel };
 		} catch (error) {
 			channel.destroy();
+			stream.destroy();
 			throw error;
 		}
+	}
+
+	async #connectTls(
+		endpoint: Endpoint,
+		expectedIdentity: PairIdentity,
+		responseTimeoutMs?: number,
+	): Promise<{ socket: TLSSocket; channel: FrameChannel }> {
+		const connectMs = this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS;
+		const canFallbackWan = Boolean(this.#relayClient?.connected);
+		const skipDirect =
+			canFallbackWan && Date.now() < (this.#directFailedUntilByPeer.get(expectedIdentity.machineUuid) ?? 0);
+
+		if (!skipDirect) {
+			const directConnectMs = canFallbackWan ? Math.min(connectMs, 1_000) : connectMs;
+			const socket = connectTls({
+				host: endpoint.host,
+				port: endpoint.port,
+				key: this.#identity.transportPrivateKeyPem,
+				cert: this.#identity.transportCertificate,
+				rejectUnauthorized: false,
+				minVersion: "TLSv1.2",
+				servername: "omp-federation",
+			});
+			this.#rememberSocket(socket);
+			this.#setDeadline(socket, directConnectMs, "Federation connection timed out");
+			const channel = new FrameChannel(socket, { closeGraceMs: this.#options.timeouts?.closeGraceMs });
+			try {
+				await this.#waitForConnect(socket, "secureConnect");
+				this.#verifyPeerCertificate(socket, expectedIdentity);
+				this.#setDeadline(socket, responseTimeoutMs ?? connectMs, "Federation response timed out");
+				this.#lastTransportByPeer.set(expectedIdentity.machineUuid, "direct");
+				this.#directFailedUntilByPeer.delete(expectedIdentity.machineUuid);
+				return { socket, channel };
+			} catch (directError) {
+				channel.destroy();
+				if (!canFallbackWan || !this.#relayClient?.connected) throw directError;
+				// Do not fall back on certificate/pinning mismatches against an active server.
+				if (directError instanceof Error && /certificate|pin|identity/i.test(directError.message)) {
+					throw directError;
+				}
+				this.#directFailedUntilByPeer.set(expectedIdentity.machineUuid, Date.now() + 30_000);
+			}
+		}
+
+		if (!this.#relayClient?.connected) {
+			throw new Error("Federation relay client disconnected before WAN fallback");
+		}
+		// WAN cascade: simultaneous UDP NAT hole-punching first, then zero-knowledge byte relay.
+		try {
+			const udpStream = await this.#relayClient.connectViaHolePunch(expectedIdentity.machineUuid, "federation");
+			const conn = await this.#connectTlsOverStream(udpStream, expectedIdentity, connectMs, responseTimeoutMs);
+			this.#lastTransportByPeer.set(expectedIdentity.machineUuid, "holepunch");
+			return conn;
+		} catch (punchError) {
+			this.#options.logger?.debug?.("UDP hole-punch failed; falling back to zero-knowledge relay", {
+				peer: expectedIdentity.machineUuid,
+				error: messageOf(punchError),
+			});
+		}
+		const relaySocket = await this.#relayClient.connectViaRelay(
+			expectedIdentity.machineUuid,
+			"federation",
+			connectMs,
+		);
+		const conn = await this.#connectTlsOverStream(relaySocket, expectedIdentity, connectMs, responseTimeoutMs);
+		this.#lastTransportByPeer.set(expectedIdentity.machineUuid, "relay");
+		return conn;
 	}
 
 	#verifyPeerCertificate(socket: TLSSocket, expectedIdentity: PairIdentity): void {
@@ -1549,6 +2165,10 @@ export class FederationService {
 			cleanup();
 			deferred.reject(error);
 		};
+		const onClose = (): void => {
+			cleanup();
+			deferred.reject(new Error(`Socket closed before ${event}`));
+		};
 		const onConnect = (): void => {
 			cleanup();
 			deferred.resolve();
@@ -1556,9 +2176,11 @@ export class FederationService {
 		const cleanup = (): void => {
 			socket.off(event, onConnect);
 			socket.off("error", onError);
+			socket.off("close", onClose);
 		};
 		socket.once(event, onConnect);
 		socket.once("error", onError);
+		socket.once("close", onClose);
 		await deferred.promise;
 	}
 

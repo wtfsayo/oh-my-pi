@@ -2,6 +2,7 @@ import { createSocket as createUdpSocket, type Socket as UdpSocket } from "node:
 import { connect as connectTcp } from "node:net";
 import { isIP } from "node:net";
 import { derivedFederationEndpoint, formatEndpoint, isWildcardHost, parseEndpoint } from "./protocol";
+import type { FederationRelayClient } from "./relay";
 
 /** Default OMP federation pairing port (federation mTLS listens on port + 1). */
 export const DEFAULT_FEDERATION_PORT = 44_270;
@@ -30,7 +31,7 @@ export interface DiscoveryAdvertisement {
 }
 
 export interface DiscoveredPeer {
-	source: "mdns" | "tailscale";
+	source: "mdns" | "tailscale" | "relay";
 	displayName: string;
 	host: string;
 	port: number;
@@ -53,7 +54,7 @@ export interface DiscoverOptions {
 }
 
 export interface DiscoveryProvider {
-	readonly name: "mdns" | "tailscale";
+	readonly name: "mdns" | "tailscale" | "relay";
 	start?(advertisement: DiscoveryAdvertisement): Promise<void>;
 	stop?(): Promise<void>;
 	discover(options?: DiscoverOptions): Promise<DiscoveredPeer[]>;
@@ -810,5 +811,53 @@ export class DiscoveryManager {
 		return unique.sort(
 			(a, b) => a.displayName.localeCompare(b.displayName) || a.pairingEndpoint.localeCompare(b.pairingEndpoint),
 		);
+	}
+}
+
+/**
+ * WAN peer discovery backed by a connected {@link FederationRelayClient}.
+ * Returns untrusted candidates registered on the same rendezvous/relay server;
+ * pairing still uses `relay:<machineUuid>` + out-of-band fingerprint verification.
+ */
+export class RelayDiscoveryProvider implements DiscoveryProvider {
+	readonly name = "relay" as const;
+	readonly #client: FederationRelayClient;
+
+	constructor(client: FederationRelayClient) {
+		this.#client = client;
+	}
+
+	async discover(options: DiscoverOptions = {}): Promise<DiscoveredPeer[]> {
+		if (!this.#client.connected) return [];
+		const peers = await this.#client.listPeers(options.timeoutMs ?? DEFAULT_DISCOVER_TIMEOUT_MS);
+		const results: DiscoveredPeer[] = [];
+		for (const peer of peers) {
+			let host = "relay";
+			let port = 0;
+			let pairingEndpoint = `relay:${peer.machineUuid}`;
+			let federationEndpoint = `relay:${peer.machineUuid}`;
+			if (peer.listenEndpoint) {
+				try {
+					const parsed = parseEndpoint(peer.listenEndpoint);
+					host = parsed.host;
+					port = parsed.port;
+					pairingEndpoint = formatEndpoint(parsed);
+					federationEndpoint = formatEndpoint(derivedFederationEndpoint(pairingEndpoint));
+				} catch {
+					// Keep relay:<machineUuid> fallback.
+				}
+			}
+			results.push({
+				source: "relay",
+				displayName: peer.displayName,
+				host,
+				port,
+				pairingEndpoint,
+				federationEndpoint,
+				machineUuid: peer.machineUuid,
+				seenAt: peer.seenAt,
+			});
+		}
+		return results;
 	}
 }

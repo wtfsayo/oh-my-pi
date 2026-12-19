@@ -17,7 +17,7 @@ import type { IrcDeliveryReceipt } from "./irc-types";
 /** Daemon module kind and `caps` key. */
 export const AGENT_MESH_KIND = "agents";
 /** Bumped on incompatible changes to the messages below. */
-export const AGENT_MESH_VERSION = 4;
+export const AGENT_MESH_VERSION = 5;
 /** Key of the one room unit, in the global scope. */
 export const AGENT_MESH_ROOM_KEY = "room";
 
@@ -81,6 +81,16 @@ export interface MeshRemoteMachine {
 	sessions: MeshRemoteSession[];
 }
 
+export type MeshRemoteReadResult =
+	| { ok: true; content: string; contentType: string; notes?: string[] }
+	| { ok: false; error: string };
+
+export interface MeshRemoteReviveResult {
+	outcome: "revived" | "already_live" | "failed";
+	status?: string;
+	error?: string;
+}
+
 /** Instance → room. */
 export type MeshUp =
 	| { t: "state"; state: MeshState }
@@ -95,6 +105,25 @@ export type MeshUp =
 			body: string;
 			progress?: boolean;
 	  }
+	| {
+			t: "read_remote";
+			id: string;
+			machine: string;
+			toPid?: number;
+			target: string;
+			segments?: string[];
+	  }
+	| { t: "read_result"; id: string; result: MeshRemoteReadResult }
+	| {
+			t: "revive_remote";
+			id: string;
+			machine: string;
+			toPid?: number;
+			target: string;
+			from: string;
+			reason?: string;
+	  }
+	| { t: "revive_result"; id: string; result: MeshRemoteReviveResult }
 	| { t: "user_input" }
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
 
@@ -112,8 +141,13 @@ export type MeshDown =
 			to: string;
 			body: string;
 			progress?: boolean;
+			allowRevive?: boolean;
 	  }
-	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
+	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt }
+	| { t: "read_local"; id: string; target: string; segments?: string[] }
+	| { t: "read_result"; id: string; result: MeshRemoteReadResult }
+	| { t: "revive_local"; id: string; target: string; from: string; reason?: string }
+	| { t: "revive_result"; id: string; result: MeshRemoteReviveResult };
 
 /** Split LF-delimited JSON from a tunnel's byte stream. */
 export function lineReader(onMessage: (message: unknown) => void): (chunk: Uint8Array) => void {

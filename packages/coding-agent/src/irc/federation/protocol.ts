@@ -7,8 +7,12 @@ export const PENDING_TTL_MS = 10 * 60_000;
 export const PRESENCE_TTL_MS = 120_000;
 export const PRESENCE_HEARTBEAT_MS = 30_000;
 export const MESSAGE_TTL_MS = 60_000;
+export const READ_TTL_MS = 60_000;
+export const REVIVE_TTL_MS = 60_000;
 export const ENDPOINT_UPDATE_TTL_MS = 60_000;
 export const MAX_MESSAGE_BODY_BYTES = 16 * 1024;
+export const MAX_READ_CHUNK_BYTES = 32 * 1024;
+export const MAX_REMOTE_READ_BYTES = 2 * 1024 * 1024;
 export const TRANSPORT_CHALLENGE_BYTES = 16;
 
 export const DOMAINS = {
@@ -20,8 +24,14 @@ export const DOMAINS = {
 	presence: "omp-federation/1:presence\0",
 	message: "omp-federation/1:message\0",
 	messageReceipt: "omp-federation/1:message-receipt\0",
+	readRequest: "omp-federation/1:read-request\0",
+	readChunk: "omp-federation/1:read-chunk\0",
+	reviveRequest: "omp-federation/1:revive-request\0",
+	reviveReceipt: "omp-federation/1:revive-receipt\0",
 	endpointUpdate: "omp-federation/1:endpoint-update\0",
 	endpointUpdateAck: "omp-federation/1:endpoint-update-ack\0",
+	relayRegister: "omp-federation/1:relay-register\0",
+	relayBind: "omp-federation/1:relay-bind\0",
 } as const;
 
 export type Capability = "presence" | "message" | "revive";
@@ -192,6 +202,61 @@ export interface EndpointProbe {
 	requesterMachineUuid: string;
 }
 
+export interface AgentReadRequest {
+	kind: "agent_read_request";
+	requestId: string;
+	senderMachineUuid: string;
+	recipientMachineUuid: string;
+	target: string;
+	segments?: string[];
+	sentAt: number;
+	expiresAt: number;
+	signature: string;
+}
+
+export interface AgentReadChunk {
+	kind: "agent_read_chunk";
+	requestId: string;
+	senderMachineUuid: string;
+	recipientMachineUuid: string;
+	seq: number;
+	done: boolean;
+	contentType?: string;
+	notes?: string[];
+	chunk: string;
+	error?: string;
+	signedAt: number;
+	signature: string;
+}
+
+export type ReviveOutcome = "revived" | "already_live" | "failed";
+
+export interface AgentReviveRequest {
+	kind: "agent_revive_request";
+	requestId: string;
+	senderMachineUuid: string;
+	recipientMachineUuid: string;
+	target: string;
+	from: string;
+	reason?: string;
+	sentAt: number;
+	expiresAt: number;
+	signature: string;
+}
+
+export interface AgentReviveReceipt {
+	kind: "agent_revive_receipt";
+	requestId: string;
+	senderMachineUuid: string;
+	recipientMachineUuid: string;
+	target: string;
+	outcome: ReviveOutcome;
+	status?: string;
+	error?: string;
+	signedAt: number;
+	signature: string;
+}
+
 export type PairMessage =
 	| PairStart
 	| PairResponse
@@ -204,6 +269,10 @@ export type PairMessage =
 	| Presence
 	| AgentMessage
 	| AgentMessageReceipt
+	| AgentReadRequest
+	| AgentReadChunk
+	| AgentReviveRequest
+	| AgentReviveReceipt
 	| EndpointUpdate
 	| EndpointUpdateAck
 	| EndpointProbe;
@@ -354,6 +423,43 @@ function expectString(value: unknown, field: string, maxLength = 4096): string {
 		throw new Error(`Invalid ${field}`);
 	}
 	return value;
+}
+
+function expectChunkText(value: unknown, field: string, maxBytes: number): string {
+	if (typeof value !== "string" || hasLoneSurrogate(value)) {
+		throw new Error(`Invalid ${field}`);
+	}
+	if (Buffer.byteLength(value, "utf8") > maxBytes) {
+		throw new Error(`${field} exceeds the byte limit`);
+	}
+	return value;
+}
+
+function expectSafeTextArray(value: unknown, field: string, maxItems: number, maxLength: number): string[] {
+	if (!Array.isArray(value) || value.length > maxItems) throw new Error(`Invalid ${field}`);
+	return value.map(item => expectSafeText(item, field, maxLength));
+}
+
+/** Split UTF-8 text into chunks <= `maxBytes` without splitting surrogate pairs or multibyte code points. */
+export function sliceUtf8Chunks(text: string, maxBytes = MAX_READ_CHUNK_BYTES): string[] {
+	if (maxBytes < 4) throw new Error("Chunk byte limit must be at least 4");
+	if (text.length === 0) return [""];
+	const chunks: string[] = [];
+	let current = "";
+	let currentBytes = 0;
+	for (const char of text) {
+		const charBytes = Buffer.byteLength(char, "utf8");
+		if (currentBytes + charBytes > maxBytes && current.length > 0) {
+			chunks.push(current);
+			current = char;
+			currentBytes = charBytes;
+		} else {
+			current += char;
+			currentBytes += charBytes;
+		}
+	}
+	if (current.length > 0 || chunks.length === 0) chunks.push(current);
+	return chunks;
 }
 
 function expectEpoch(value: unknown, field: string): number {
@@ -707,6 +813,135 @@ export function parsePairMessage(value: unknown): PairMessage {
 			return {
 				kind: "endpoint_probe",
 				requesterMachineUuid: expectBase64Url(value.requesterMachineUuid, "requesterMachineUuid", 16),
+			};
+		}
+		case "agent_read_request": {
+			expectKeys(
+				value,
+				[
+					"kind",
+					"requestId",
+					"senderMachineUuid",
+					"recipientMachineUuid",
+					"target",
+					"sentAt",
+					"expiresAt",
+					"signature",
+				],
+				["segments"],
+			);
+			const sentAt = expectEpoch(value.sentAt, "sentAt");
+			const expiresAt = expectEpoch(value.expiresAt, "expiresAt");
+			if (expiresAt <= sentAt) throw new Error("Invalid read request expiry");
+			return {
+				kind: "agent_read_request",
+				requestId: expectBase64Url(value.requestId, "requestId", 16),
+				senderMachineUuid: expectBase64Url(value.senderMachineUuid, "senderMachineUuid", 16),
+				recipientMachineUuid: expectBase64Url(value.recipientMachineUuid, "recipientMachineUuid", 16),
+				target: expectSafeText(value.target, "read target", 256),
+				...(value.segments === undefined
+					? {}
+					: { segments: expectSafeTextArray(value.segments, "read segments", 16, 128) }),
+				sentAt,
+				expiresAt,
+				signature: expectBase64Url(value.signature, "signature", 64),
+			};
+		}
+		case "agent_read_chunk": {
+			expectKeys(
+				value,
+				[
+					"kind",
+					"requestId",
+					"senderMachineUuid",
+					"recipientMachineUuid",
+					"seq",
+					"done",
+					"chunk",
+					"signedAt",
+					"signature",
+				],
+				["contentType", "notes", "error"],
+			);
+			if (typeof value.done !== "boolean") throw new Error("Invalid read chunk done flag");
+			return {
+				kind: "agent_read_chunk",
+				requestId: expectBase64Url(value.requestId, "requestId", 16),
+				senderMachineUuid: expectBase64Url(value.senderMachineUuid, "senderMachineUuid", 16),
+				recipientMachineUuid: expectBase64Url(value.recipientMachineUuid, "recipientMachineUuid", 16),
+				seq: expectEpoch(value.seq, "seq"),
+				done: value.done,
+				...(value.contentType === undefined
+					? {}
+					: { contentType: expectSafeText(value.contentType, "contentType", 128) }),
+				...(value.notes === undefined ? {} : { notes: expectSafeTextArray(value.notes, "notes", 16, 256) }),
+				chunk: expectChunkText(value.chunk, "read chunk", MAX_READ_CHUNK_BYTES),
+				...(value.error === undefined ? {} : { error: expectSafeText(value.error, "read error", 512) }),
+				signedAt: expectEpoch(value.signedAt, "signedAt"),
+				signature: expectBase64Url(value.signature, "signature", 64),
+			};
+		}
+		case "agent_revive_request": {
+			expectKeys(
+				value,
+				[
+					"kind",
+					"requestId",
+					"senderMachineUuid",
+					"recipientMachineUuid",
+					"target",
+					"from",
+					"sentAt",
+					"expiresAt",
+					"signature",
+				],
+				["reason"],
+			);
+			const sentAt = expectEpoch(value.sentAt, "sentAt");
+			const expiresAt = expectEpoch(value.expiresAt, "expiresAt");
+			if (expiresAt <= sentAt) throw new Error("Invalid revive request expiry");
+			return {
+				kind: "agent_revive_request",
+				requestId: expectBase64Url(value.requestId, "requestId", 16),
+				senderMachineUuid: expectBase64Url(value.senderMachineUuid, "senderMachineUuid", 16),
+				recipientMachineUuid: expectBase64Url(value.recipientMachineUuid, "recipientMachineUuid", 16),
+				target: expectSafeText(value.target, "revive target", 256),
+				from: expectSafeText(value.from, "revive sender", 256),
+				...(value.reason === undefined ? {} : { reason: expectSafeText(value.reason, "revive reason", 256) }),
+				sentAt,
+				expiresAt,
+				signature: expectBase64Url(value.signature, "signature", 64),
+			};
+		}
+		case "agent_revive_receipt": {
+			expectKeys(
+				value,
+				[
+					"kind",
+					"requestId",
+					"senderMachineUuid",
+					"recipientMachineUuid",
+					"target",
+					"outcome",
+					"signedAt",
+					"signature",
+				],
+				["status", "error"],
+			);
+			if (value.outcome !== "revived" && value.outcome !== "already_live" && value.outcome !== "failed") {
+				throw new Error("Invalid revive receipt outcome");
+			}
+			return {
+				kind: "agent_revive_receipt",
+				requestId: expectBase64Url(value.requestId, "requestId", 16),
+				senderMachineUuid: expectBase64Url(value.senderMachineUuid, "senderMachineUuid", 16),
+				recipientMachineUuid: expectBase64Url(value.recipientMachineUuid, "recipientMachineUuid", 16),
+				target: expectSafeText(value.target, "revive target", 256),
+				outcome: value.outcome,
+				...(value.status === undefined ? {} : { status: expectSafeText(value.status, "revive status", 64) }),
+				...(value.error === undefined ? {} : { error: expectSafeText(value.error, "revive error", 512) }),
+				signedAt: expectEpoch(value.signedAt, "signedAt"),
+				signature: expectBase64Url(value.signature, "signature", 64),
 			};
 		}
 		default:
