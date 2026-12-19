@@ -347,8 +347,56 @@ describe("federation peer store", () => {
 		await expect(store.activate({ pending, identity: transcript.responder })).rejects.toThrow(
 			"Pairing has not been accepted locally",
 		);
+		// The caller's copy does not count: an accepted copy of a stored, unaccepted pending is still refused.
+		await expect(
+			store.activate({ pending: { ...pending, accepted: NO_ACCESS }, identity: transcript.responder }),
+		).rejects.toThrow("Pairing has not been accepted locally");
 		expect(store.listActive()).toEqual([]);
 		expect(store.getPending(pending.pairingId)?.pairingId).toBe(pending.pairingId);
+	});
+
+	it("refuses to activate from a stale pending once the stored record is gone or differs", async () => {
+		const directory = await temporaryDirectory();
+		const identity = await makeIdentity(directory, "one");
+		const transcript = transcriptFor(identity);
+		const store = await PeerStore.open(directory);
+		const { pending: created } = await store.createPending({
+			pairingId: transcript.pairingId,
+			transcript,
+			transcriptHash: randomBase64Url(32),
+			role: "initiator",
+		});
+		const stale = await store.acceptPending(created.pairingId, { message: true, revive: true });
+		await expect(
+			store.activate({ pending: { ...stale, transcriptHash: randomBase64Url(32) }, identity: transcript.responder }),
+		).rejects.toThrow("Unknown or expired pairing");
+		// The operator rejects while the transport handshake still holds the record it read earlier.
+		expect(await store.deletePending(stale.pairingId)).toBeTrue();
+		expect(await store.deletePending(stale.pairingId)).toBeFalse();
+		await expect(store.activate({ pending: stale, identity: transcript.responder })).rejects.toThrow(
+			"Unknown or expired pairing",
+		);
+		expect(store.listActive()).toEqual([]);
+		expect((await PeerStore.open(directory)).listActive()).toEqual([]);
+	});
+
+	it("builds the access from the stored answer, not the caller's copy", async () => {
+		const directory = await temporaryDirectory();
+		const identity = await makeIdentity(directory, "one");
+		const transcript = transcriptFor(identity);
+		const store = await PeerStore.open(directory);
+		const { pending: created } = await store.createPending({
+			pairingId: transcript.pairingId,
+			transcript,
+			transcriptHash: randomBase64Url(32),
+			role: "initiator",
+		});
+		const accepted = await store.acceptPending(created.pairingId, NO_ACCESS);
+		const active = await store.activate({
+			pending: { ...accepted, accepted: { message: true, revive: true } },
+			identity: transcript.responder,
+		});
+		expect(active.acl).toEqual({ presence: true, message: false, revive: false });
 	});
 
 	it("keeps one pending per peer: the initiator sorting first wins, and the newer wins from one initiator", async () => {

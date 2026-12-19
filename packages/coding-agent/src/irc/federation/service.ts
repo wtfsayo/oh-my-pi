@@ -448,6 +448,8 @@ export class FederationService {
 	/** Responder pairings the local operator rejected: pairing ID -> transcript hash. */
 	#rejectedHere = new Map<string, string>();
 	#confirmLoops = new Set<string>();
+	/** Pairings whose removal from the store is under way; see {@link #settle}. */
+	#settling = new Set<string>();
 	#started = false;
 
 	constructor(options: FederationServiceOptions, store: PeerStore) {
@@ -668,6 +670,7 @@ export class FederationService {
 		const relayMatch = /^relay:([A-Za-z0-9_-]{16,64})$/.exec(endpointText.trim());
 		const endpoint = relayMatch ? undefined : parseEndpoint(endpointText);
 		const relayTargetUuid = relayMatch?.[1];
+		const startedAt = Date.now();
 		const pairingId = randomBase64Url(16);
 		const initiatorNonce = randomBase64Url(16);
 		const initiator = this.identity;
@@ -717,14 +720,15 @@ export class FederationService {
 		} finally {
 			channel.destroy();
 		}
-		const created = await this.#store.createPending({
+		// Dated from before the responder recorded it, so the initiator gives up first and never confirms a
+		// pairing the responder already let expire.
+		const created = await this.#createPending({
 			pairingId,
 			transcript,
 			transcriptHash,
 			role: "initiator",
-			ttlMs: this.#options.timeouts?.pendingMs,
+			now: startedAt,
 		});
-		this.#recordSuperseded(created);
 		return this.#pendingPairing(created.pending);
 	}
 
@@ -746,34 +750,33 @@ export class FederationService {
 	}
 
 	/**
-	 * Record the local operator's no and drop the pending record. An initiator
-	 * tells the responder with a signed `pair_cancel`; a responder refuses the
-	 * initiator's next confirm with `pair_rejected`.
+	 * Record the local operator's no, drop the pending record, and push a signed
+	 * `pair_cancel` to the peer. A responder also refuses the initiator's next
+	 * confirm with `pair_rejected`, for when the push does not arrive.
 	 */
 	async rejectPair(pairingId: string): Promise<void> {
 		const pending = this.#store.getPending(pairingId);
 		if (!pending) throw new Error("Unknown or expired pairing");
-		await this.#store.deletePending(pairingId);
-		this.#recordOutcome(pairingId, { state: "rejected", by: "local" });
-		if (pending.role === "responder") {
-			this.#remember(this.#rejectedHere, pairingId, pending.transcriptHash);
-			return;
+		// Activation may have won the lock since the read; then this machine is paired and the no comes too late.
+		if (!(await this.#settlePending(pairingId, { state: "rejected", by: "local" }))) {
+			throw new Error("Unknown or expired pairing");
 		}
+		if (pending.role === "responder") this.#remember(this.#rejectedHere, pairingId, pending.transcriptHash);
 		if (!this.#started) return;
-		const unsigned: Omit<PairCancel, "initiatorSignature"> = {
+		const unsigned: Omit<PairCancel, "signature"> = {
 			kind: "pair_cancel",
 			pairingId,
 			transcriptHash: pending.transcriptHash,
 		};
 		const cancel: PairCancel = {
 			...unsigned,
-			initiatorSignature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.pairCancel, unsigned),
+			signature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.pairCancel, unsigned),
 		};
-		const responder = pending.transcript.responder;
+		const peer = pendingPeerIdentity(pending);
 		try {
-			await this.#pairingRequest(parseEndpoint(responder.listenEndpoint), cancel, responder.machineUuid);
+			await this.#pairingRequest(parseEndpoint(peer.listenEndpoint), cancel, peer.machineUuid);
 		} catch (error) {
-			// The responder's record expires on its own; the local answer is already final.
+			// The peer's record expires on its own; the local answer is already final.
 			this.#options.logger?.debug?.("Could not deliver pairing cancel", { error: messageOf(error) });
 		}
 	}
@@ -782,7 +785,7 @@ export class FederationService {
 	pairingOutcome(pairingId: string): PairingOutcome {
 		const recorded = this.#outcomes.get(pairingId);
 		if (recorded) return recorded;
-		if (this.#store.getPending(pairingId)) return { state: "pending" };
+		if (this.#settling.has(pairingId) || this.#store.getPending(pairingId)) return { state: "pending" };
 		const active = this.#store.listActive().find(peer => peer.pairingId === pairingId);
 		if (active) return { state: "active", machineUuid: active.machineUuid };
 		if (this.#store.hasExpiredPending(pairingId)) return { state: "expired" };
@@ -1286,16 +1289,56 @@ export class FederationService {
 		this.#remember(this.#outcomes, pairingId, outcome);
 	}
 
-	#recordSuperseded(created: CreatedPending): void {
-		for (const item of created.superseded) {
-			this.#recordOutcome(item.pairingId, { state: "superseded", by: item.by });
+	/**
+	 * Run a store change that removes these pairings and records their outcomes.
+	 * Meanwhile `pairingOutcome` answers `pending` for them, so no caller sees a
+	 * pairing as unknown between the store dropping it and its outcome landing.
+	 */
+	async #settle<T>(pairingIds: readonly string[], change: () => Promise<T>): Promise<T> {
+		for (const pairingId of pairingIds) this.#settling.add(pairingId);
+		try {
+			return await change();
+		} finally {
+			for (const pairingId of pairingIds) this.#settling.delete(pairingId);
 		}
+	}
+
+	/** Remove a pending record and record its outcome; false when it was already gone. */
+	async #settlePending(pairingId: string, outcome: PairingOutcome): Promise<boolean> {
+		return this.#settle([pairingId], async () => {
+			const removed = await this.#store.deletePending(pairingId);
+			if (removed) this.#recordOutcome(pairingId, outcome);
+			return removed;
+		});
+	}
+
+	/** Record a verified pairing; pairings with the same peer that lose the tie-break become `superseded`. */
+	async #createPending(input: {
+		pairingId: string;
+		transcript: PairTranscript;
+		transcriptHash: string;
+		role: "initiator" | "responder";
+		now?: number;
+	}): Promise<CreatedPending> {
+		const peerUuid = (input.role === "initiator" ? input.transcript.responder : input.transcript.initiator)
+			.machineUuid;
+		const rivals = this.#store
+			.listPending()
+			.filter(pending => pendingPeerIdentity(pending).machineUuid === peerUuid)
+			.map(pending => pending.pairingId);
+		return this.#settle(rivals, async () => {
+			const created = await this.#store.createPending({ ...input, ttlMs: this.#options.timeouts?.pendingMs });
+			for (const item of created.superseded) {
+				this.#recordOutcome(item.pairingId, { state: "superseded", by: item.by });
+			}
+			return created;
+		});
 	}
 
 	async #sweepExpiredPending(): Promise<void> {
 		try {
-			for (const pending of await this.#store.removeExpiredPending()) {
-				if (!this.#outcomes.has(pending.pairingId)) this.#recordOutcome(pending.pairingId, { state: "expired" });
+			for (const pending of this.#store.listExpiredPending()) {
+				await this.#settlePending(pending.pairingId, { state: "expired" });
 			}
 		} catch (error) {
 			this.#options.logger?.debug?.("Could not remove expired pairings", { error: messageOf(error) });
@@ -1323,10 +1366,7 @@ export class FederationService {
 		while (this.#started) {
 			let pending = this.#store.getPending(pairingId);
 			if (!pending) {
-				if (this.pairingOutcome(pairingId).state === "expired") {
-					await this.#store.deletePending(pairingId);
-					this.#recordOutcome(pairingId, { state: "expired" });
-				}
+				if (this.#store.hasExpiredPending(pairingId)) await this.#settlePending(pairingId, { state: "expired" });
 				return;
 			}
 			try {
@@ -1336,9 +1376,8 @@ export class FederationService {
 				return;
 			} catch (error) {
 				if (error instanceof PairingError && error.code !== PAIR_ERROR.approvalRequired) {
-					if (!this.#store.getPending(pairingId)) return;
-					await this.#store.deletePending(pairingId);
-					this.#recordOutcome(
+					// Already gone when a cancel or the local operator settled the outcome first.
+					await this.#settlePending(
 						pairingId,
 						error.code === PAIR_ERROR.rejected
 							? { state: "rejected", by: "remote" }
@@ -1466,14 +1505,7 @@ export class FederationService {
 			responder,
 		};
 		const transcriptHash = envelopeFingerprint(transcript);
-		const created = await this.#store.createPending({
-			pairingId: start.pairingId,
-			transcript,
-			transcriptHash,
-			role: "responder",
-			ttlMs: this.#options.timeouts?.pendingMs,
-		});
-		this.#recordSuperseded(created);
+		await this.#createPending({ pairingId: start.pairingId, transcript, transcriptHash, role: "responder" });
 		channel.write({
 			kind: "pair_reveal_ack",
 			pairingId: start.pairingId,
@@ -1524,26 +1556,42 @@ export class FederationService {
 		};
 	}
 
-	/** The initiator's operator said no: drop the record and answer that the pairing is now rejected. */
+	/**
+	 * The other operator said no: drop our record of the pairing and answer that
+	 * it is now rejected. The signature must come from the peer in our own record.
+	 */
 	async #handleCancel(cancel: PairCancel): Promise<PairMessage> {
+		const { signature, ...unsigned } = cancel;
+		const cancelled = pairError(PAIR_ERROR.rejected, new Error("Pairing was cancelled"), cancel.pairingId);
 		const pending = this.#store.getPending(cancel.pairingId);
-		if (!pending || pending.role !== "responder") throw new Error("Unknown responder pairing");
-		if (!fingerprintsEqual(cancel.transcriptHash, pending.transcriptHash))
-			throw new Error("Cancel transcript hash mismatch");
-		const { initiatorSignature, ...unsigned } = cancel;
-		if (
-			!verifyEnvelope(
-				pending.transcript.initiator.envelopePublicKey,
-				DOMAINS.pairCancel,
-				unsigned,
-				initiatorSignature,
-			)
-		) {
+		if (pending) {
+			if (!fingerprintsEqual(cancel.transcriptHash, pending.transcriptHash))
+				throw new Error("Cancel transcript hash mismatch");
+			if (!verifyEnvelope(pendingPeerIdentity(pending).envelopePublicKey, DOMAINS.pairCancel, unsigned, signature)) {
+				throw new Error("Invalid pairing cancel signature");
+			}
+			if (await this.#settlePending(cancel.pairingId, { state: "rejected", by: "remote" })) return cancelled;
+			// Activation won the lock since the read; the active case below undoes it.
+		}
+		// The cancel raced our transport handshake and we activated first. The sender
+		// signs a cancel only after deleting its own pending record, and activation
+		// requires that stored record, so the sender can never activate this pairing:
+		// a valid cancel proves it is not paired, and keeping our side would leave us
+		// paired with a machine that refuses us.
+		const active = this.#store.getActiveByPairing(cancel.pairingId, cancel.transcriptHash);
+		if (!active) throw new Error("Unknown or expired pairing");
+		if (!verifyEnvelope(active.identity.envelopePublicKey, DOMAINS.pairCancel, unsigned, signature)) {
 			throw new Error("Invalid pairing cancel signature");
 		}
-		await this.#store.deletePending(cancel.pairingId);
-		this.#recordOutcome(cancel.pairingId, { state: "rejected", by: "remote" });
-		return pairError(PAIR_ERROR.rejected, new Error("Pairing was cancelled"), cancel.pairingId);
+		const removed = await this.#settle([cancel.pairingId], async () => {
+			const peer = await this.#store.removeActiveByPairing(cancel.pairingId, cancel.transcriptHash);
+			if (peer) this.#recordOutcome(cancel.pairingId, { state: "rejected", by: "remote" });
+			return peer;
+		});
+		if (!removed) throw new Error("Unknown or expired pairing");
+		this.#presenceSeqByPeer.delete(removed.machineUuid);
+		this.#emitRosterChange();
+		return cancelled;
 	}
 
 	async #handleFederationSocket(socket: TLSSocket): Promise<void> {

@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import { type AddressInfo, connect as connectTcp, createServer, type Server } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { withFileLock } from "@oh-my-pi/pi-utils";
 import { FrameChannel } from "../src/irc/federation/frames";
 import {
 	envelopeFingerprint,
@@ -19,11 +20,15 @@ import {
 	parseEndpoint,
 	parsePairMessage,
 	randomBase64Url,
+	type PairCancel,
+	type PairConfirm,
 	type PairIdentity,
 	type PairMessage,
 	type PairStart,
 	type PairTranscript,
 } from "../src/irc/federation/protocol";
+import { writeJsonAtomic } from "../src/irc/federation/persistence";
+import type { ActivePeer, PendingPeer } from "../src/irc/federation/store";
 import { makeNode, NO_ACCESS, pairNodes, stopTrackedNodes, waitForOutcome } from "./helpers/federation-test-helpers";
 
 const servers: Server[] = [];
@@ -44,6 +49,34 @@ async function identityFor(name: string): Promise<IdentityMaterial> {
 		listenEndpoint: "127.0.0.1:0",
 		displayName: name,
 	});
+}
+
+interface StoredState {
+	pending: PendingPeer[];
+	active: ActivePeer[];
+}
+
+function statePath(directory: string): string {
+	return path.join(directory, "federation", "state.json");
+}
+
+async function storedState(directory: string): Promise<StoredState> {
+	return JSON.parse(await fs.readFile(statePath(directory), "utf8")) as StoredState;
+}
+
+function signedCancel(signer: IdentityMaterial, pairingId: string, transcriptHash: string): PairCancel {
+	const unsigned: Omit<PairCancel, "signature"> = { kind: "pair_cancel", pairingId, transcriptHash };
+	return { ...unsigned, signature: signEnvelope(signer.envelopePrivateKeyPem, DOMAINS.pairCancel, unsigned) };
+}
+
+/** Send one frame on a fresh plaintext pairing connection and return the reply. */
+async function sendOnce(endpoint: string, frame: unknown): Promise<PairMessage> {
+	const client = rawPairingClient(endpoint);
+	try {
+		return await client.send(frame);
+	} finally {
+		client.close();
+	}
 }
 
 interface ObservedExchange {
@@ -213,22 +246,157 @@ describe("federation pairing handshake", () => {
 		expect(b.service.pairingOutcome(pairingId)).toEqual({ state: "active", machineUuid: a.identity.machineUuid });
 	});
 
-	it("ends the pairing on both sides when the responder's operator says no", async () => {
-		const a = await makeNode("a", { extraServiceOptions: { timeouts: { confirmRetryMs: 50 } } });
+	it("ends the pairing on both sides when the responder's operator says no, before the initiator answers", async () => {
+		const a = await makeNode("a");
 		const b = await makeNode("b");
 		b.service.openPairingWindow();
 		const pending = await a.service.requestPair(b.service.pairingEndpoint);
 		await b.service.rejectPair(pending.pairingId);
 		expect(b.service.listPending()).toEqual([]);
 		expect(b.service.pairingOutcome(pending.pairingId)).toEqual({ state: "rejected", by: "local" });
-		await a.service.acceptPair(pending.pairingId, { message: true, revive: true });
-		expect(await waitForOutcome(a.service, pending.pairingId, "rejected")).toEqual({
-			state: "rejected",
-			by: "remote",
-		});
+		// The responder's cancel reached the initiator; its operator never answered.
+		expect(a.service.pairingOutcome(pending.pairingId)).toEqual({ state: "rejected", by: "remote" });
 		expect(a.service.listPending()).toEqual([]);
+		await expect(a.service.acceptPair(pending.pairingId, NO_ACCESS)).rejects.toThrow("Unknown or expired pairing");
 		expect(a.service.getRoster().peers).toEqual([]);
 		expect(b.service.getRoster().peers).toEqual([]);
+	});
+
+	it("still refuses the initiator's confirm when the responder's cancel cannot be delivered", async () => {
+		const b = await makeNode("b");
+		b.service.openPairingWindow();
+		const material = await identityFor("unreachable");
+		// A listen endpoint nothing answers on, so the responder's cancel push fails.
+		const closed = createServer();
+		const bound = Promise.withResolvers<void>();
+		closed.listen(0, "127.0.0.1", bound.resolve);
+		await bound.promise;
+		const deadPort = (closed.address() as AddressInfo).port;
+		const shut = Promise.withResolvers<void>();
+		closed.close(() => shut.resolve());
+		await shut.promise;
+		const initiator: PairIdentity = { ...publicIdentity(material), listenEndpoint: `127.0.0.1:${deadPort}` };
+		const pairingId = randomBase64Url(16);
+		const initiatorNonce = randomBase64Url(16);
+		const client = rawPairingClient(b.service.pairingEndpoint);
+		let transcript: PairTranscript;
+		try {
+			const response = await client.send({
+				kind: "pair_start",
+				pairingId,
+				initiatorCommitment: pairNonceCommitment(pairingId, initiatorNonce, initiator),
+				initiator,
+			});
+			if (response.kind !== "pair_response") throw new Error("Expected pair_response");
+			transcript = {
+				protocol: FEDERATION_PROTOCOL,
+				kind: "pair-transcript",
+				pairingId,
+				initiatorNonce,
+				responderNonce: response.responderNonce,
+				initiator,
+				responder: response.responder,
+			};
+			expect((await client.send({ kind: "pair_reveal", pairingId, initiatorNonce })).kind).toBe("pair_reveal_ack");
+		} finally {
+			client.close();
+		}
+		await b.service.rejectPair(pairingId);
+		const confirm: PairConfirm = {
+			kind: "pair_confirm",
+			pairingId,
+			transcriptHash: envelopeFingerprint(transcript),
+			initiatorSignature: signEnvelope(material.envelopePrivateKeyPem, DOMAINS.initiator, transcript),
+		};
+		expect(await sendOnce(b.service.pairingEndpoint, confirm)).toMatchObject({
+			kind: "pair_error",
+			code: PAIR_ERROR.rejected,
+		});
+	});
+
+	it("refuses a cancel signed by a third key and keeps the pending pairing", async () => {
+		const a = await makeNode("a");
+		const b = await makeNode("b");
+		b.service.openPairingWindow();
+		const pending = await a.service.requestPair(b.service.pairingEndpoint);
+		const [stored] = (await storedState(b.directory)).pending;
+		const forged = signedCancel(await identityFor("mallory"), pending.pairingId, stored!.transcriptHash);
+		expect(await sendOnce(b.service.pairingEndpoint, forged)).toEqual({
+			kind: "pair_error",
+			pairingId: pending.pairingId,
+			code: "pairing_rejected",
+			message: "Invalid pairing cancel signature",
+		});
+		expect(b.service.listPending().map(item => item.pairingId)).toEqual([pending.pairingId]);
+		expect(b.service.pairingOutcome(pending.pairingId)).toEqual({ state: "pending" });
+	});
+
+	it("removes an active peer when that peer's cancel for the same pairing arrives after activation", async () => {
+		const a = await makeNode("a");
+		const b = await makeNode("b");
+		const pairingId = await pairNodes(a, b, { waitForPresence: false });
+		const [active] = (await storedState(b.directory)).active;
+		expect(active?.pairingId).toBe(pairingId);
+		// A holds no record of the pairing, only the signed cancel it sent after deleting its pending.
+		await a.service.removePeer(b.identity.machineUuid);
+		const refusals: Array<[PairCancel, string]> = [
+			[signedCancel(a.identity, randomBase64Url(16), active!.transcriptHash), "Unknown or expired pairing"],
+			[signedCancel(a.identity, pairingId, randomBase64Url(32)), "Unknown or expired pairing"],
+			[
+				signedCancel(await identityFor("mallory"), pairingId, active!.transcriptHash),
+				"Invalid pairing cancel signature",
+			],
+		];
+		for (const [cancel, message] of refusals) {
+			expect(await sendOnce(b.service.pairingEndpoint, cancel)).toMatchObject({ kind: "pair_error", message });
+			expect(b.service.getRoster().peers.map(peer => peer.machineUuid)).toEqual([a.identity.machineUuid]);
+		}
+		let rosterChanges = 0;
+		b.service.onRosterChange(() => rosterChanges++);
+		expect(
+			await sendOnce(b.service.pairingEndpoint, signedCancel(a.identity, pairingId, active!.transcriptHash)),
+		).toEqual({ kind: "pair_error", pairingId, code: PAIR_ERROR.rejected, message: "Pairing was cancelled" });
+		expect(b.service.getRoster().peers).toEqual([]);
+		expect(b.service.pairingOutcome(pairingId)).toEqual({ state: "rejected", by: "remote" });
+		expect(rosterChanges).toBe(1);
+	});
+
+	it("refuses a no that arrives after activation already won, without recording it or sending a cancel", async () => {
+		const a = await makeNode("a");
+		const b = await makeNode("b");
+		b.service.openPairingWindow();
+		const pending = await a.service.requestPair(b.service.pairingEndpoint);
+		const holding = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		// Another holder of the state lock activates the pairing between B's read and B's delete.
+		const activation = withFileLock(path.join(b.directory, "federation", "state"), async () => {
+			holding.resolve();
+			await release.promise;
+			const state = await storedState(b.directory);
+			const [stored] = state.pending;
+			state.pending = [];
+			state.active.push({
+				machineUuid: stored!.transcript.initiator.machineUuid,
+				identity: stored!.transcript.initiator,
+				transcriptHash: stored!.transcriptHash,
+				pairingId: stored!.pairingId,
+				pairedAt: Date.now(),
+				acl: { presence: true, message: false, revive: false },
+			});
+			await writeJsonAtomic(statePath(b.directory), state);
+		});
+		await holding.promise;
+		const rejecting = b.service.rejectPair(pending.pairingId);
+		release.resolve();
+		await activation;
+		await expect(rejecting).rejects.toThrow("Unknown or expired pairing");
+		expect(b.service.pairingOutcome(pending.pairingId)).toEqual({
+			state: "active",
+			machineUuid: a.identity.machineUuid,
+		});
+		// No cancel went out: the initiator still holds its pending pairing.
+		expect(a.service.pairingOutcome(pending.pairingId)).toEqual({ state: "pending" });
+		expect(a.service.listPending().map(item => item.pairingId)).toEqual([pending.pairingId]);
 	});
 
 	it("ends the pairing on both sides when the initiator's operator says no", async () => {

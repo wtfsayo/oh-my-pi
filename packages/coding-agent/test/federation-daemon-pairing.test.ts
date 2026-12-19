@@ -146,7 +146,7 @@ describe("federation daemon pairing session", () => {
 			await waitForPairStatus(b, status => status.phase === "failed", "beta learns of the refusal"),
 		).toMatchObject({ phase: "failed", reason: "rejected_there" });
 
-		// The responder says no; the initiator learns it once its own operator answers.
+		// The responder says no; the initiator learns it without its own operator answering.
 		await daemonCall(a, "pair", { target: b.endpoint });
 		await daemonCall(b, "pair", { target: a.endpoint });
 		const second = await waitForSharedCode(a, b);
@@ -154,11 +154,6 @@ describe("federation daemon pairing session", () => {
 		expect(
 			await daemonCall<FederationPairStatus>(b, "pair_answer", { pairingId: second.b.pairingId, accept: false }),
 		).toMatchObject({ phase: "failed", reason: "rejected_here" });
-		await daemonCall(a, "pair_answer", {
-			pairingId: second.a.pairingId,
-			accept: true,
-			access: { message: true, revive: true },
-		});
 		expect(
 			await waitForPairStatus(a, status => status.phase === "failed", "alpha learns of the refusal"),
 		).toMatchObject({ phase: "failed", reason: "rejected_there" });

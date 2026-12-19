@@ -124,12 +124,15 @@ export interface PairRevealAck {
 	responderSignature: string;
 }
 
-/** The initiator's operator said no; the responder drops its pending record. */
+/**
+ * One operator said no. Either side sends it, signed with its envelope key; the
+ * receiver drops its record of this pairing.
+ */
 export interface PairCancel {
 	kind: "pair_cancel";
 	pairingId: string;
 	transcriptHash: string;
-	initiatorSignature: string;
+	signature: string;
 }
 
 export interface PairConfirm {
@@ -637,12 +640,12 @@ export function parsePairMessage(value: unknown): PairMessage {
 			};
 		}
 		case "pair_cancel": {
-			expectKeys(value, ["kind", "pairingId", "transcriptHash", "initiatorSignature"]);
+			expectKeys(value, ["kind", "pairingId", "transcriptHash", "signature"]);
 			return {
 				kind: "pair_cancel",
 				pairingId: expectBase64Url(value.pairingId, "pairingId", 16),
 				transcriptHash: expectBase64Url(value.transcriptHash, "transcriptHash", 32),
-				initiatorSignature: expectBase64Url(value.initiatorSignature, "initiatorSignature", 64),
+				signature: expectBase64Url(value.signature, "signature", 64),
 			};
 		}
 		case "pair_confirm": {

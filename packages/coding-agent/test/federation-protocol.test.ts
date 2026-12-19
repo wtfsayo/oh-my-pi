@@ -144,7 +144,7 @@ describe("federation protocol", () => {
 				kind: "pair_cancel",
 				pairingId,
 				transcriptHash: randomBase64Url(32),
-				initiatorSignature: randomBase64Url(64),
+				signature: randomBase64Url(64),
 			},
 		];
 		for (const frame of frames) {

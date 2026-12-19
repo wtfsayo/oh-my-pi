@@ -230,14 +230,9 @@ export class PeerStore {
 		return pending !== undefined && isExpired(pending, now);
 	}
 
-	/** Remove pending records past their expiry and return them. */
-	async removeExpiredPending(now = Date.now()): Promise<PendingPeer[]> {
-		if (!this.#state.pending.some(item => isExpired(item, now))) return [];
-		return this.#mutate(state => {
-			const expired = state.pending.filter(item => isExpired(item, now));
-			state.pending = state.pending.filter(item => !isExpired(item, now));
-			return expired;
-		});
+	/** Pending records past their expiry that are still stored, for the owner to remove and report. */
+	listExpiredPending(now = Date.now()): PendingPeer[] {
+		return this.#state.pending.filter(item => isExpired(item, now));
 	}
 
 	getActive(machineUuid: string): ActivePeer | undefined {
@@ -378,12 +373,12 @@ export class PeerStore {
 				remoteConfirmReceived: false,
 			};
 			state.seenPairingIds[input.pairingId] = now + Math.max(ttlMs, PENDING_TTL_MS);
-			state.pending = state.pending.filter(item => !isExpired(item, now));
 			const peerUuid = pendingPeerIdentity(pending).machineUuid;
 			const superseded: CreatedPending["superseded"] = [];
 			let survivor = pending;
+			// Expired records are not live; they stay until their owner removes and reports them.
 			for (const existing of state.pending) {
-				if (pendingPeerIdentity(existing).machineUuid !== peerUuid) continue;
+				if (isExpired(existing, now) || pendingPeerIdentity(existing).machineUuid !== peerUuid) continue;
 				const winner = preferredPending(existing, survivor);
 				const loser = winner === existing ? survivor : existing;
 				superseded.push({ pairingId: loser.pairingId, by: winner.pairingId });
@@ -415,16 +410,22 @@ export class PeerStore {
 		}));
 	}
 
-	async deletePending(pairingId: string): Promise<void> {
-		await this.#mutate(state => {
+	/** Remove a pending record; false when none was stored (already activated, rejected, or expired). */
+	async deletePending(pairingId: string): Promise<boolean> {
+		return this.#mutate(state => {
+			const before = state.pending.length;
 			state.pending = state.pending.filter(item => item.pairingId !== pairingId);
+			return state.pending.length < before;
 		});
 	}
 
+	/**
+	 * Activate the peer of a pending pairing. Decided under the lock from the
+	 * stored record, never from the caller's copy: a pairing rejected, superseded
+	 * or expired while its transport handshake ran must not become active.
+	 */
 	async activate(input: { pending: PendingPeer; identity: PairIdentity; now?: number }): Promise<ActivePeer> {
 		const now = input.now ?? Date.now();
-		const accepted = input.pending.accepted;
-		if (!accepted) throw new Error("Pairing has not been accepted locally");
 		return this.#mutate(state => {
 			assertNoActiveKeyConflict(state.active, input.identity);
 			const existing = state.active.find(item => item.machineUuid === input.identity.machineUuid);
@@ -432,6 +433,16 @@ export class PeerStore {
 				state.pending = state.pending.filter(item => item.pairingId !== input.pending.pairingId);
 				return existing;
 			}
+			const stored = state.pending.find(item => item.pairingId === input.pending.pairingId);
+			if (
+				!stored ||
+				isExpired(stored, now) ||
+				!fingerprintsEqual(stored.transcriptHash, input.pending.transcriptHash)
+			) {
+				throw new Error("Unknown or expired pairing");
+			}
+			const accepted = stored.accepted;
+			if (!accepted) throw new Error("Pairing has not been accepted locally");
 			// A re-pair takes the grants this operator just chose, so stale ACLs are never carried over silently.
 			const active: ActivePeer = {
 				machineUuid: input.identity.machineUuid,
@@ -456,6 +467,19 @@ export class PeerStore {
 			const updated = { ...current, acl: { ...current.acl, ...acl } };
 			state.active[index] = updated;
 			return updated;
+		});
+	}
+
+	/** Remove the active peer created by exactly this pairing and return it; undefined when none is stored. */
+	async removeActiveByPairing(pairingId: string, transcriptHash: string): Promise<ActivePeer | undefined> {
+		return this.#mutate(state => {
+			const peer = state.active.find(
+				item => item.pairingId === pairingId && fingerprintsEqual(item.transcriptHash, transcriptHash),
+			);
+			if (!peer) return undefined;
+			state.active = state.active.filter(item => item !== peer);
+			delete state.replay[peer.machineUuid];
+			return peer;
 		});
 	}
 

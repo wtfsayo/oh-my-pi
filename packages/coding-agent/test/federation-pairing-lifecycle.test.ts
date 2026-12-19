@@ -152,6 +152,79 @@ describe("federation pairing lifecycle", () => {
 		expect(b.service.getRoster().peers.map(peer => peer.machineUuid)).toEqual([a.identity.machineUuid]);
 	});
 
+	it("activates neither side when the responder's operator says no while the transport handshake runs", async () => {
+		const a = await makeCustomNode("a", { store: true });
+		const b = await makeNode("b");
+		b.service.openPairingWindow();
+		const pending = await a.service.requestPair(b.service.pairingEndpoint);
+		// Accept on A's store directly so no confirm loop runs while the test drives A's side by hand.
+		await a.store!.acceptPending(pending.pairingId, NO_ACCESS);
+		await b.service.acceptPair(pending.pairingId, NO_ACCESS);
+		const stored = a.store!.getPending(pending.pairingId)!;
+		const binding = { pairingId: pending.pairingId, transcriptHash: stored.transcriptHash };
+
+		const pairingChannel = new FrameChannel(connectTcp(parseEndpoint(b.service.pairingEndpoint)));
+		const ack = await exchange(pairingChannel, {
+			kind: "pair_confirm",
+			...binding,
+			initiatorSignature: signEnvelope(a.identity.envelopePrivateKeyPem, DOMAINS.initiator, stored.transcript),
+		} satisfies PairConfirm);
+		pairingChannel.destroy();
+		expect(ack.kind).toBe("pair_confirm_ack");
+
+		// B has checked A's proof and waits for A's commit, holding the pending record it read earlier.
+		const channel = new FrameChannel(
+			await connectRawTls(derivedFederationEndpoint(b.service.identity.listenEndpoint), a.identity),
+		);
+		const responderChallenge = await exchange(channel, {
+			kind: "pair_transport_challenge",
+			...binding,
+			challenge: transportChallenge(),
+		} satisfies PairTransportChallenge);
+		if (responderChallenge.kind !== "pair_transport_challenge") throw new Error("Expected responder challenge");
+		const unsignedProof: Omit<PairTransportProof, "signature"> = {
+			kind: "pair_transport_proof",
+			...binding,
+			challenge: responderChallenge.challenge,
+			machineUuid: a.identity.machineUuid,
+			transportPublicKeyHash: a.identity.transportPublicKeyHash,
+			transportCertificateHash: a.identity.transportCertificateHash,
+			transportKeyEpoch: a.identity.transportKeyEpoch,
+		};
+		const responderProof = await exchange(channel, {
+			...unsignedProof,
+			signature: signEnvelope(a.identity.envelopePrivateKeyPem, DOMAINS.transport, unsignedProof),
+		});
+		expect(responderProof.kind).toBe("pair_transport_proof");
+
+		await b.service.rejectPair(pending.pairingId);
+		// B's cancel reached A, which dropped its own record without its operator answering.
+		expect(a.service.pairingOutcome(pending.pairingId)).toEqual({ state: "rejected", by: "remote" });
+
+		const unsignedCommit: Omit<PairCommit, "signature"> = {
+			kind: "pair_commit",
+			...binding,
+			signerMachineUuid: a.identity.machineUuid,
+			peerMachineUuid: b.identity.machineUuid,
+		};
+		const afterCommit = await exchange(channel, {
+			...unsignedCommit,
+			signature: signEnvelope(a.identity.envelopePrivateKeyPem, DOMAINS.commit, unsignedCommit),
+		} satisfies PairCommit);
+		channel.destroy();
+		expect(afterCommit).toEqual({
+			kind: "pair_error",
+			pairingId: pending.pairingId,
+			code: "federation_rejected",
+			message: "Unknown or expired pairing",
+		});
+		expect(b.service.getRoster().peers).toEqual([]);
+		expect(a.service.getRoster().peers).toEqual([]);
+		expect(a.service.listPending()).toEqual([]);
+		expect(b.service.listPending()).toEqual([]);
+		expect(b.service.pairingOutcome(pending.pairingId)).toEqual({ state: "rejected", by: "local" });
+	});
+
 	it("lets the initiator finish after the responder activated but its commit was lost", async () => {
 		const receivedByA: IncomingAgentMessage[] = [];
 		const receivedByB: IncomingAgentMessage[] = [];
