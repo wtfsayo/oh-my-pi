@@ -209,6 +209,32 @@ describe("federation pairing handshake", () => {
 		expect(b.service.pairingOutcome(pairingId)).toEqual({ state: "failed", error: "Unknown pairing" });
 	});
 
+	it("refuses a reveal that arrives after the pairing window closed and records nothing", async () => {
+		const a = await makeNode("a");
+		const b = await makeNode("b");
+		b.service.openPairingWindow();
+		const pairingId = randomBase64Url(16);
+		const nonce = randomBase64Url(16);
+		const client = rawPairingClient(b.service.pairingEndpoint);
+		try {
+			const response = await client.send({
+				kind: "pair_start",
+				pairingId,
+				initiatorCommitment: pairNonceCommitment(pairingId, nonce, a.service.identity),
+				initiator: a.service.identity,
+			});
+			expect(response.kind).toBe("pair_response");
+			b.service.closePairingWindow();
+			expect(await client.send({ kind: "pair_reveal", pairingId, initiatorNonce: nonce })).toMatchObject({
+				kind: "pair_error",
+				code: PAIR_ERROR.closed,
+			});
+		} finally {
+			client.close();
+		}
+		expect(b.service.listPending()).toEqual([]);
+	});
+
 	it("answers an old-shape pair_start with pairing_version and records nothing", async () => {
 		const a = await makeNode("a");
 		const b = await makeNode("b");

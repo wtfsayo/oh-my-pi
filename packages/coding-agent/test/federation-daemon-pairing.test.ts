@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
+import { type AddressInfo, connect as connectTcp, createServer, type Server } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AgentsRoomBridge } from "../src/daemon/modules/agents";
@@ -23,8 +24,10 @@ import {
 
 const directories: string[] = [];
 const modules: DaemonPairNode[] = [];
+const proxies: Server[] = [];
 
 afterEach(async () => {
+	for (const proxy of proxies.splice(0)) proxy.close();
 	await Promise.all(modules.splice(0).map(node => node.fed.dispose()));
 	await stopTrackedNodes();
 	await Promise.all(directories.splice(0).map(directory => fs.rm(directory, { recursive: true, force: true })));
@@ -67,6 +70,22 @@ async function startDaemon(
 	});
 	expect(status.state).toBe("unpaired");
 	return { ...node, endpoint: status.local!.pairingEndpoint, machineUuid: status.local!.machineUuid };
+}
+
+/** A TCP proxy to `endpoint` that holds every reply for `delayMs`, so a handshake through it stays in flight. */
+async function slowProxyTo(endpoint: string, delayMs: number): Promise<string> {
+	const [host, port] = endpoint.split(":");
+	const proxy = createServer(client => {
+		const upstream = connectTcp({ host, port: Number(port) });
+		client.pipe(upstream);
+		upstream.on("data", chunk => setTimeout(() => client.writable && client.write(chunk), delayMs));
+		upstream.on("close", () => setTimeout(() => client.end(), delayMs));
+		client.on("error", () => upstream.destroy());
+		upstream.on("error", () => client.destroy());
+	});
+	proxies.push(proxy);
+	await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+	return `127.0.0.1:${(proxy.address() as AddressInfo).port}`;
 }
 
 async function roster(node: DaemonPairNode): Promise<FederationStatusSnapshot> {
@@ -205,6 +224,29 @@ describe("federation daemon pairing session", () => {
 		await expect(outsider.service.requestPair(a.endpoint)).rejects.toMatchObject({ code: PAIR_ERROR.closed });
 		expect((await roster(a)).pendingCount).toBe(0);
 		expect((await roster(b)).pendingCount).toBe(0);
+	});
+
+	it("leaves no pairing behind when the operator cancels while the outbound handshake is in flight", async () => {
+		const a = await startDaemon("alpha", 0);
+		const b = await startDaemon("beta", 60_000);
+		await daemonCall(b, "pair");
+		await daemonCall(a, "pair", { target: await slowProxyTo(b.endpoint, 150) });
+		// The handshake needs two delayed replies; cancel between them.
+		await Bun.sleep(200);
+		expect(await daemonCall<FederationPairStatus>(a, "pair_cancel")).toMatchObject({
+			phase: "failed",
+			reason: "cancelled",
+		});
+		// Beta recorded the pairing when the reveal arrived, then alpha's daemon dropped it and said so.
+		expect(
+			await waitForPairStatus(b, status => status.phase === "failed", "beta is told the pairing was dropped"),
+		).toMatchObject({ reason: "rejected_there" });
+		await waitForRoster(a, status => status.pendingCount === 0, "alpha holds no pending");
+		await waitForRoster(b, status => status.pendingCount === 0, "beta holds no pending");
+		// A new session starts clean instead of offering the cancelled pairing again.
+		const again = await daemonCall<FederationPairStatus>(a, "pair", { target: b.endpoint });
+		expect(again.phase).toBe("searching");
+		expect(again.pairingId).toBeUndefined();
 	});
 
 	it("asks which machine to pair with when discovery finds several", async () => {

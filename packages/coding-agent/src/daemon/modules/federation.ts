@@ -659,8 +659,13 @@ export class FederationDaemonModule implements DaemonModule {
 		if (this.#pairSession !== session) return;
 		clearInterval(session.timer);
 		session.timer = undefined;
-		if (this.#service?.started) this.#service.closePairingWindow();
+		const service = this.#service?.started ? this.#service : undefined;
+		service?.closePairingWindow();
 		this.#setPairView(session, view);
+		// A session owns every pending record: one left behind would be offered to the next session as if fresh.
+		if (service) {
+			for (const pending of service.listPending()) void this.#dropPairing(service, pending.pairingId);
+		}
 	}
 
 	async #pairTick(session: PairSession): Promise<void> {
@@ -711,7 +716,11 @@ export class FederationDaemonModule implements DaemonModule {
 		const name = session.endpointName ?? session.endpoint;
 		try {
 			const pending = await service.requestPair(session.endpoint);
-			if (this.#pairSession !== session || isTerminalPairPhase(session.view.phase)) return;
+			if (this.#pairSession !== session || isTerminalPairPhase(session.view.phase)) {
+				// The session ended while the handshake ran; the pairing it produced must not outlive it.
+				await this.#dropPairing(service, pending.pairingId);
+				return;
+			}
 			this.#showPending(session, pending);
 		} catch (error) {
 			if (this.#pairSession !== session || isTerminalPairPhase(session.view.phase)) return;
@@ -909,8 +918,10 @@ export class FederationDaemonModule implements DaemonModule {
 			const peerName = session.view.peer?.displayName ?? "the other machine";
 			try {
 				await service.rejectPair(pairingId);
-			} catch (error) {
-				logger.debug("Federation pairing was already gone when declined", { error: errorMessage(error) });
+			} catch {
+				// The pairing was settled before this no landed (activated, cancelled there, expired): report that.
+				this.#followPairing(session, service, pairingId);
+				return this.#pairStatus();
 			}
 			this.#endPair(session, {
 				phase: "failed",
@@ -931,15 +942,18 @@ export class FederationDaemonModule implements DaemonModule {
 		service?.closePairingWindow();
 		if (!session || isTerminalPairPhase(session.view.phase)) return this.#pairStatus();
 		const pairingId = session.view.pairingId;
-		if (pairingId && service) {
-			try {
-				await service.rejectPair(pairingId);
-			} catch (error) {
-				logger.debug("Federation pairing was already gone when cancelled", { error: errorMessage(error) });
-			}
-		}
+		if (pairingId && service) await this.#dropPairing(service, pairingId);
 		this.#endPair(session, { phase: "failed", reason: "cancelled", error: "Pairing cancelled." });
 		return this.#pairStatus();
+	}
+
+	/** Reject a pairing and tell the peer; a pairing already settled is left as it is. */
+	async #dropPairing(service: FederationService, pairingId: string): Promise<void> {
+		try {
+			await service.rejectPair(pairingId);
+		} catch (error) {
+			logger.debug("Federation pairing was already settled when dropped", { error: errorMessage(error) });
+		}
 	}
 
 	#buildDiscovery(config: FederationDaemonConfig, service?: FederationService): DiscoveryManager {

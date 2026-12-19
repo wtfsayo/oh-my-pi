@@ -1505,6 +1505,8 @@ export class FederationService {
 			responder,
 		};
 		const transcriptHash = envelopeFingerprint(transcript);
+		// The operator may have cancelled between our response and this reveal; a pairing recorded now would have no session.
+		if (Date.now() >= this.#pairingWindowUntil) throw new PairingError(PAIR_ERROR.closed, "Pairing window is closed");
 		await this.#createPending({ pairingId: start.pairingId, transcript, transcriptHash, role: "responder" });
 		channel.write({
 			kind: "pair_reveal_ack",
