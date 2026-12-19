@@ -340,6 +340,39 @@ describe("federation pairing handshake", () => {
 		});
 	});
 
+	it("answers a confirm that lands while the responder's no is being recorded with pair_rejected", async () => {
+		const a = await makeNode("a");
+		const b = await makeNode("b");
+		b.service.openPairingWindow();
+		const pending = await a.service.requestPair(b.service.pairingEndpoint);
+		const stored = (await storedState(a.directory)).pending[0];
+		const holding = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		// Hold the responder's store lock so its reject is under way but its record is not gone yet.
+		const held = withFileLock(path.join(b.directory, "federation", "state"), async () => {
+			holding.resolve();
+			await release.promise;
+		});
+		await holding.promise;
+		const rejecting = b.service.rejectPair(pending.pairingId);
+		const confirm: PairConfirm = {
+			kind: "pair_confirm",
+			pairingId: pending.pairingId,
+			transcriptHash: stored.transcriptHash,
+			initiatorSignature: signEnvelope(a.identity.envelopePrivateKeyPem, DOMAINS.initiator, stored.transcript),
+		};
+		try {
+			expect(await sendOnce(b.service.pairingEndpoint, confirm)).toMatchObject({
+				kind: "pair_error",
+				code: PAIR_ERROR.rejected,
+			});
+		} finally {
+			release.resolve();
+			await held;
+			await rejecting;
+		}
+	});
+
 	it("refuses a cancel signed by a third key and keeps the pending pairing", async () => {
 		const a = await makeNode("a");
 		const b = await makeNode("b");

@@ -757,11 +757,13 @@ export class FederationService {
 	async rejectPair(pairingId: string): Promise<void> {
 		const pending = this.#store.getPending(pairingId);
 		if (!pending) throw new Error("Unknown or expired pairing");
+		// Remembered before the record goes: a confirm landing in between must hear "rejected", not "unknown pairing".
+		if (pending.role === "responder") this.#remember(this.#rejectedHere, pairingId, pending.transcriptHash);
 		// Activation may have won the lock since the read; then this machine is paired and the no comes too late.
 		if (!(await this.#settlePending(pairingId, { state: "rejected", by: "local" }))) {
+			this.#rejectedHere.delete(pairingId);
 			throw new Error("Unknown or expired pairing");
 		}
-		if (pending.role === "responder") this.#remember(this.#rejectedHere, pairingId, pending.transcriptHash);
 		if (!this.#started) return;
 		const unsigned: Omit<PairCancel, "signature"> = {
 			kind: "pair_cancel",
