@@ -14,6 +14,7 @@ import {
 	lineReader,
 	type MeshDown,
 	type MeshPeer,
+	type MeshRemoteMachine,
 	type MeshUp,
 } from "../../irc/mesh-protocol";
 import type { DaemonModule, ModuleTunnel, ModuleUnit } from "../module";
@@ -31,29 +32,125 @@ interface Member {
 	peer?: MeshPeer;
 }
 
-/** A send forwarded to `toPid`, awaiting its receipt for `originPid`'s request `originId`. */
+/** A send forwarded to `toPid`, awaiting its receipt for either a local peer or an inbound federation call. */
 interface Forward {
-	originPid: number;
-	originId: string;
+	originPid?: number;
+	originId?: string;
+	resolve?: (receipt: IrcDeliveryReceipt) => void;
 	toPid: number;
 	to: string;
 	timer: NodeJS.Timeout;
+}
+
+export interface RemoteSendParams {
+	originPid: number;
+	machine: string;
+	toPid?: number;
+	to: string;
+	from: string;
+	body: string;
+	progress?: boolean;
+}
+
+export interface InboundFederationDelivery {
+	fromMachine: string;
+	fromPid?: number;
+	from: string;
+	toPid?: number;
+	to: string;
+	body: string;
+}
+
+export interface AgentsFederationBridge {
+	remoteMachines(): MeshRemoteMachine[];
+	sendRemote(params: RemoteSendParams): Promise<IrcDeliveryReceipt>;
+	noteUserInput(): void;
+}
+
+/**
+ * In-process coordinator connecting the daemon's `agents` room unit and `federation` module.
+ * Tests instantiate isolated bridges per node; the daemon uses {@link defaultAgentsBridge}.
+ */
+export class AgentsRoomBridge {
+	#room: RoomUnit | undefined;
+	#federation: AgentsFederationBridge | undefined;
+	#localRosterListeners = new Set<() => void>();
+
+	attachRoom(room: RoomUnit): void {
+		this.#room = room;
+		room.broadcastRemoteRoster();
+	}
+
+	detachRoom(room: RoomUnit): void {
+		if (this.#room === room) this.#room = undefined;
+	}
+
+	setFederation(federation: AgentsFederationBridge | undefined): void {
+		this.#federation = federation;
+		this.#room?.broadcastRemoteRoster();
+	}
+
+	get federation(): AgentsFederationBridge | undefined {
+		return this.#federation;
+	}
+
+	listLocalPeers(): MeshPeer[] {
+		return this.#room?.listPeers() ?? [];
+	}
+
+	onLocalRosterChanged(listener: () => void): () => void {
+		this.#localRosterListeners.add(listener);
+		return () => {
+			this.#localRosterListeners.delete(listener);
+		};
+	}
+
+	notifyLocalRosterChanged(): void {
+		for (const listener of this.#localRosterListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.debug("agent mesh: local roster listener failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
+
+	notifyRemoteRosterChanged(): void {
+		this.#room?.broadcastRemoteRoster();
+	}
+
+	deliverFromFederation(delivery: InboundFederationDelivery): Promise<IrcDeliveryReceipt> {
+		if (!this.#room) {
+			return Promise.resolve({
+				to: delivery.to,
+				outcome: "failed",
+				error: "No live omp instances on this machine.",
+			});
+		}
+		return this.#room.deliverFromFederation(delivery);
+	}
 }
 
 function emit(tunnel: ModuleTunnel, message: MeshDown): void {
 	tunnel.send(`${JSON.stringify(message)}\n`);
 }
 
-class RoomUnit implements ModuleUnit {
+export class RoomUnit implements ModuleUnit {
 	label = "agent mesh";
 	readonly ready = Promise.resolve();
 	readonly exited: Promise<{ exitCode?: number; reason?: string }>;
 	readonly #exit = Promise.withResolvers<{ exitCode?: number; reason?: string }>();
 	readonly #members = new Map<number, Member>();
 	readonly #forwards = new Map<string, Forward>();
+	readonly #bridge: AgentsRoomBridge;
+	#remoteInFlight = 0;
 
-	constructor() {
+	constructor(bridge: AgentsRoomBridge = defaultAgentsBridge) {
+		this.#bridge = bridge;
 		this.exited = this.#exit.promise;
+		this.#bridge.attachRoom(this);
 	}
 
 	pids(): number[] {
@@ -61,7 +158,75 @@ class RoomUnit implements ModuleUnit {
 	}
 
 	busy(): boolean {
-		return this.#forwards.size > 0;
+		return this.#forwards.size > 0 || this.#remoteInFlight > 0;
+	}
+
+	listPeers(): MeshPeer[] {
+		return [...this.#members.values()].flatMap(member => (member.peer ? [member.peer] : []));
+	}
+
+	broadcastRemoteRoster(): void {
+		const machines = this.#bridge.federation?.remoteMachines() ?? [];
+		for (const member of this.#members.values()) emit(member.tunnel, { t: "remote_roster", machines });
+	}
+
+	deliverFromFederation(delivery: InboundFederationDelivery): Promise<IrcDeliveryReceipt> {
+		let target: Member | undefined;
+		if (delivery.toPid !== undefined) {
+			target = this.#members.get(delivery.toPid);
+			if (!target) {
+				return Promise.resolve({
+					to: delivery.to,
+					outcome: "failed",
+					error: `No live omp instance with pid ${delivery.toPid}.`,
+				});
+			}
+		} else if (this.#members.size === 1) {
+			target = this.#members.values().next().value;
+		} else if (this.#members.size === 0) {
+			return Promise.resolve({
+				to: delivery.to,
+				outcome: "failed",
+				error: "No live omp instances on this machine.",
+			});
+		} else {
+			const pids = [...this.#members.keys()].sort((a, b) => a - b).join(", ");
+			return Promise.resolve({
+				to: delivery.to,
+				outcome: "failed",
+				error: `Multiple live omp instances on this machine (${pids}); address a specific PID (<pid>@<machine>).`,
+			});
+		}
+		if (!target) {
+			return Promise.resolve({
+				to: delivery.to,
+				outcome: "failed",
+				error: "No live omp instances on this machine.",
+			});
+		}
+		const id = crypto.randomUUID();
+		const { promise, resolve } = Promise.withResolvers<IrcDeliveryReceipt>();
+		const timer = setTimeout(
+			() => this.#settle(id, { to: delivery.to, outcome: "failed", error: "Delivery unconfirmed (timed out)." }),
+			RECEIPT_TIMEOUT_MS,
+		);
+		timer.unref();
+		this.#forwards.set(id, {
+			resolve,
+			toPid: target.pid,
+			to: delivery.to,
+			timer,
+		});
+		emit(target.tunnel, {
+			t: "deliver",
+			id,
+			fromMachine: delivery.fromMachine,
+			...(delivery.fromPid !== undefined ? { fromPid: delivery.fromPid } : {}),
+			from: delivery.from,
+			to: delivery.to,
+			body: delivery.body,
+		});
+		return promise;
 	}
 
 	attach(tunnel: ModuleTunnel): void {
@@ -83,9 +248,11 @@ class RoomUnit implements ModuleUnit {
 					else if (forward.originPid === pid) this.#drop(id);
 				}
 				this.#broadcastRoster();
+				this.#bridge.notifyLocalRosterChanged();
 			},
 		);
 		this.#broadcastRoster();
+		emit(tunnel, { t: "remote_roster", machines: this.#bridge.federation?.remoteMachines() ?? [] });
 	}
 
 	#onMessage(member: Member, message: MeshUp): void {
@@ -96,6 +263,10 @@ class RoomUnit implements ModuleUnit {
 				for (const other of this.#members.values()) {
 					if (other !== member) emit(other.tunnel, { t: "peer", peer: member.peer });
 				}
+				this.#bridge.notifyLocalRosterChanged();
+				return;
+			case "user_input":
+				this.#bridge.federation?.noteUserInput();
 				return;
 			case "send": {
 				const target = this.#members.get(message.toPid);
@@ -136,6 +307,56 @@ class RoomUnit implements ModuleUnit {
 				});
 				return;
 			}
+			case "send_remote": {
+				const federation = this.#bridge.federation;
+				if (!federation) {
+					emit(member.tunnel, {
+						t: "receipt",
+						id: message.id,
+						receipt: {
+							to: message.to,
+							outcome: "failed",
+							error: "Federation is not running on this daemon. Start it with `omp federation start`.",
+						},
+					});
+					return;
+				}
+				this.#remoteInFlight++;
+				void federation
+					.sendRemote({
+						originPid: member.pid,
+						machine: message.machine,
+						toPid: message.toPid,
+						to: message.to,
+						from: message.from,
+						body: message.body,
+						progress: message.progress,
+					})
+					.then(
+						receipt => {
+							if (this.#members.get(member.pid) === member) {
+								emit(member.tunnel, { t: "receipt", id: message.id, receipt });
+							}
+						},
+						error => {
+							if (this.#members.get(member.pid) === member) {
+								emit(member.tunnel, {
+									t: "receipt",
+									id: message.id,
+									receipt: {
+										to: message.to,
+										outcome: "failed",
+										error: error instanceof Error ? error.message : String(error),
+									},
+								});
+							}
+						},
+					)
+					.finally(() => {
+						this.#remoteInFlight = Math.max(0, this.#remoteInFlight - 1);
+					});
+				return;
+			}
 			case "receipt": {
 				const forward = this.#forwards.get(message.id);
 				// Only the recipient may answer its delivery.
@@ -150,8 +371,14 @@ class RoomUnit implements ModuleUnit {
 	#settle(id: string, receipt: IrcDeliveryReceipt): void {
 		const forward = this.#drop(id);
 		if (!forward) return;
-		const origin = this.#members.get(forward.originPid);
-		if (origin) emit(origin.tunnel, { t: "receipt", id: forward.originId, receipt });
+		if (forward.resolve) {
+			forward.resolve(receipt);
+			return;
+		}
+		if (forward.originPid !== undefined && forward.originId !== undefined) {
+			const origin = this.#members.get(forward.originPid);
+			if (origin) emit(origin.tunnel, { t: "receipt", id: forward.originId, receipt });
+		}
 	}
 
 	#drop(id: string): Forward | undefined {
@@ -163,23 +390,33 @@ class RoomUnit implements ModuleUnit {
 	}
 
 	#broadcastRoster(): void {
-		const peers = [...this.#members.values()].flatMap(member => (member.peer ? [member.peer] : []));
+		const peers = this.listPeers();
 		for (const member of this.#members.values()) emit(member.tunnel, { t: "roster", peers });
 	}
 
 	async stop(reason: string): Promise<void> {
+		this.#bridge.detachRoom(this);
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove forwards
-		for (const id of [...this.#forwards.keys()]) this.#drop(id);
+		for (const id of [...this.#forwards.keys()]) {
+			const forward = this.#drop(id);
+			forward?.resolve?.({ to: forward.to, outcome: "failed", error: "Agent mesh stopped." });
+		}
 		for (const member of this.#members.values()) member.tunnel.close();
 		this.#members.clear();
 		this.#exit.resolve({ reason });
 	}
 }
 
+export const defaultAgentsBridge = new AgentsRoomBridge();
+
+export function createAgentsModule(bridge: AgentsRoomBridge = defaultAgentsBridge): DaemonModule {
+	return {
+		kind: AGENT_MESH_KIND,
+		version: AGENT_MESH_VERSION,
+		policy: () => POLICY,
+		open: () => new RoomUnit(bridge),
+	};
+}
+
 /** Agent mesh switchboard, one global room unit (key: `AGENT_MESH_ROOM_KEY`). */
-export const agentsModule: DaemonModule = {
-	kind: AGENT_MESH_KIND,
-	version: AGENT_MESH_VERSION,
-	policy: () => POLICY,
-	open: () => new RoomUnit(),
-};
+export const agentsModule: DaemonModule = createAgentsModule(defaultAgentsBridge);

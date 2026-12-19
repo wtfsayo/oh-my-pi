@@ -30,7 +30,7 @@ import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/per
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
-import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
+import { formatPeerAddress, type MeshPeer, type MeshRemoteMachine, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
 import { discoverAgents, getAgent } from "../task/discovery";
 import {
@@ -79,11 +79,22 @@ interface PidTarget {
 
 function pidTarget(url: InternalUrl): PidTarget | undefined {
 	const host = url.rawHost || url.hostname;
-	if (!/^\d+$/.test(host)) return undefined;
+	if (/^\d+$/.test(host)) {
+		const [id, ...segments] = url.pathname.split("/").filter(Boolean).map(decodeSegment);
+		if (id && /[/\\\0]/.test(id)) throw new Error("Invalid agent ID in PID-qualified URL.");
+		const pid = Number(host);
+		return { address: { pid, ...(id ? { id } : {}) }, segments, local: pid === process.pid };
+	}
+	const remote = /^(\d+)?@([A-Za-z0-9_.-]+)$/.exec(host);
+	if (!remote) return undefined;
 	const [id, ...segments] = url.pathname.split("/").filter(Boolean).map(decodeSegment);
-	if (id && /[/\\\0]/.test(id)) throw new Error("Invalid agent ID in PID-qualified URL.");
-	const pid = Number(host);
-	return { address: { pid, ...(id ? { id } : {}) }, segments, local: pid === process.pid };
+	if (id && /[/\\\0]/.test(id)) throw new Error("Invalid agent ID in federated URL.");
+	const pid = remote[1] ? Number(remote[1]) : undefined;
+	return {
+		address: { machine: remote[2], ...(pid !== undefined ? { pid } : {}), ...(id ? { id } : {}) },
+		segments,
+		local: false,
+	};
 }
 
 /**
@@ -390,7 +401,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const outputId = url.rawHost || url.hostname;
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
-		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
+		if (crossInstanceEnabled(context) && (outputId === "peers" || pidTarget(url) !== undefined)) return null;
 		const { dirs, root, storage } = await this.#outputScope(context);
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const ref = registry.get(outputId);
@@ -507,32 +518,69 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	}
 
 	/**
-	 * Roster of the other omp instances: this project's, or every project's with
-	 * `?all`. `?json` lists them as a JSON array of {@link peerJson} instead.
+	 * Roster of the other omp instances: this project's, every project's with
+	 * `?all`, or paired remote machines with `?remote`. `?json` lists them as JSON.
 	 */
 	#resolvePeers(url: InternalUrl): InternalResource {
 		const mesh = agentMesh();
 		const all = url.searchParams.has("all");
-		const peers = mesh?.peers({ allProjects: all }) ?? [];
+		const remoteOnly = url.searchParams.has("remote");
+		const peers = remoteOnly ? [] : (mesh?.peers({ allProjects: all }) ?? []);
+		const remoteMachines = mesh?.remoteMachines() ?? [];
 		if (url.searchParams.has("json")) {
-			const content = `${JSON.stringify(peers.map(peerJson), null, 2)}\n`;
+			const payload = remoteOnly ? remoteMachines : peers.map(peerJson);
+			const content = `${JSON.stringify(payload, null, 2)}\n`;
+			const notes = [`This instance: ${process.pid}`];
+			if (!remoteOnly && remoteMachines.length > 0) {
+				notes.push(`Remote machines (${remoteMachines.length}): agent://peers?remote&json`);
+			}
 			return {
 				url: url.href,
 				content,
 				contentType: "application/json",
 				size: Buffer.byteLength(content, "utf-8"),
-				notes: [`This instance: ${process.pid}`],
+				notes,
 				shape: "value",
 			};
 		}
+		if (remoteOnly) {
+			const content =
+				remoteMachines.length === 0
+					? "No paired remote machines advertised by the daemon federation module.\n"
+					: `${remoteMachineLines(remoteMachines)}\n\nWrite agent://<pid>@<machine> (or agent://@<machine>) to message a remote instance; agent://peers?remote&json lists the same as JSON.\n`;
+			return {
+				url: url.href,
+				content,
+				contentType: "text/markdown",
+				size: Buffer.byteLength(content, "utf-8"),
+				notes: [`This instance: ${process.pid}`],
+				shape: "document",
+			};
+		}
 		const allHint = "agent://peers?all lists every project's.";
-		let content: string;
-		if (peers.length === 0) {
-			content = all ? "No other omp instances.\n" : `No other omp instances in this project; ${allHint}\n`;
-		} else {
+		const remoteHint =
+			remoteMachines.length > 0
+				? ` agent://peers?remote lists ${remoteMachines.length} paired remote machine${remoteMachines.length === 1 ? "" : "s"}.`
+				: "";
+		const sections: string[] = [];
+		if (peers.length > 0) {
 			const now = Date.now();
-			const list = all ? peersByProject(peers, mesh?.project, now) : peerLines(peers, now);
-			content = `${list}\n\nRead agent://<pid>/<id> for a subagent's output; write agent://<pid> to message its main agent; agent://peers?json lists the same as JSON.${all ? "" : ` ${allHint}`}\n`;
+			sections.push(all ? peersByProject(peers, mesh?.project, now) : peerLines(peers, now));
+		}
+		if (all && remoteMachines.length > 0) {
+			sections.push(`## Remote machines (federated)\n\n${remoteMachineLines(remoteMachines)}`);
+		}
+		let content: string;
+		if (sections.length === 0) {
+			content = all
+				? "No other omp instances.\n"
+				: `No other omp instances in this project; ${allHint}${remoteHint}\n`;
+		} else {
+			const footer =
+				all && remoteMachines.length > 0
+					? "Read agent://<pid>/<id> for a local subagent's output; write agent://<pid> or agent://<pid>@<machine> to message an instance; agent://peers?json and agent://peers?remote&json list JSON."
+					: `Read agent://<pid>/<id> for a subagent's output; write agent://<pid> to message its main agent; agent://peers?json lists the same as JSON.${all ? "" : ` ${allHint}${remoteHint}`}`;
+			content = `${sections.join("\n\n")}\n\n${footer}\n`;
 		}
 		return {
 			url: url.href,
@@ -544,9 +592,13 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		};
 	}
 
-	/** An agent of another omp instance, read from that instance's session files. */
+	/** An agent of another omp instance (local session files or federated presence summary). */
 	async #resolvePeer(url: InternalUrl, target: PidTarget): Promise<InternalResource> {
-		const { pid, id } = target.address;
+		if (target.address.machine !== undefined) {
+			return this.#resolveRemotePeer(url, target);
+		}
+		const pid = target.address.pid!;
+		const { id } = target.address;
 		const peer = agentMesh()?.peer(pid);
 		if (!peer) throw new Error(`No live omp instance with pid ${pid}. List them with agent://peers?all`);
 		const sessionFile = peer.sessionFile;

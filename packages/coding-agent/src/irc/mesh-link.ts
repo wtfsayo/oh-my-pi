@@ -23,6 +23,7 @@ import {
 	lineReader,
 	type MeshDown,
 	type MeshPeer,
+	type MeshRemoteMachine,
 	type MeshSubagent,
 	type MeshUp,
 	type PeerAddress,
@@ -49,8 +50,9 @@ export class AgentMesh {
 	#lease: string | undefined;
 	#joining: Promise<void> | undefined;
 	#peers = new Map<number, MeshPeer>();
+	#remoteMachines = new Map<string, MeshRemoteMachine>();
 	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
-	readonly #wakes = new WakeBudget();
+	readonly #wakes = new WakeBudget<string | number>();
 	#publishQueued = false;
 
 	constructor(projectDir: string, session: AgentSession) {
@@ -82,24 +84,93 @@ export class AgentMesh {
 		return pid === process.pid ? undefined : this.#peers.get(pid);
 	}
 
+	/** Paired remote machines advertised by the daemon's federation module. */
+	remoteMachines(): MeshRemoteMachine[] {
+		return [...this.#remoteMachines.values()];
+	}
+
+	/** Resolve a paired remote machine by alias (case-insensitive), machineUuid, or unique UUID prefix. */
+	remoteMachine(selector: string): MeshRemoteMachine | undefined {
+		const trimmed = selector.trim();
+		if (!trimmed) return undefined;
+		const byUuid = this.#remoteMachines.get(trimmed);
+		if (byUuid) return byUuid;
+		const lower = trimmed.toLowerCase();
+		for (const machine of this.#remoteMachines.values()) {
+			if (machine.alias.toLowerCase() === lower) return machine;
+		}
+		if (trimmed.length >= 8) {
+			const matches = [...this.#remoteMachines.values()].filter(machine => machine.machineUuid.startsWith(trimmed));
+			if (matches.length === 1) return matches[0];
+		}
+		return undefined;
+	}
+
+	/** True when `address` resolves to a live local or online remote peer. */
+	hasPeer(address: PeerAddress): boolean {
+		if (address.machine !== undefined) {
+			const machine = this.remoteMachine(address.machine);
+			if (!machine?.online) return false;
+			if (address.pid === undefined) return true;
+			return machine.sessions.some(session => session.pid === address.pid);
+		}
+		return address.pid !== undefined && this.peer(address.pid) !== undefined;
+	}
+
 	/**
 	 * Display name of a remote agent: its instance's session title in place of
 	 * the pid (`<title>/<id>` for a subagent). Undefined while that instance has
 	 * no title; messages still address {@link formatPeerAddress}.
 	 */
 	label(address: PeerAddress): string | undefined {
+		if (address.machine !== undefined) {
+			const machine = this.remoteMachine(address.machine);
+			if (!machine) return undefined;
+			const session =
+				address.pid !== undefined ? machine.sessions.find(item => item.pid === address.pid) : machine.sessions[0];
+			const title = session?.title;
+			if (!title) return undefined;
+			return address.id ? `${machine.alias}:${title}/${address.id}` : `${machine.alias}:${title}`;
+		}
+		if (address.pid === undefined) return undefined;
 		const title = this.peer(address.pid)?.title;
 		if (!title) return undefined;
 		return address.id ? `${title}/${address.id}` : title;
 	}
 
-	/** Deliver `body` from local agent `from` to a remote agent; resolves with the recipient's receipt. */
+	/** Deliver `body` from local agent `from` to a local-machine or federated remote agent. */
 	send(to: PeerAddress, from: string, body: string, progress?: boolean): Promise<IrcDeliveryReceipt> {
 		const address = formatPeerAddress(to);
 		const tunnel = this.#tunnel;
 		if (!tunnel)
 			return Promise.resolve({ to: address, outcome: "failed", error: "Not connected to the agent mesh." });
-		if (!this.#peers.has(to.pid)) {
+		if (to.machine !== undefined) {
+			const remoteKey = `remote:${(this.remoteMachine(to.machine)?.alias ?? to.machine).toLowerCase()}`;
+			this.#wakes.sent(remoteKey);
+			const id = crypto.randomUUID();
+			const { promise, resolve } = Promise.withResolvers<IrcDeliveryReceipt>();
+			const timer = setTimeout(() => {
+				if (this.#pending.delete(id))
+					resolve({ to: address, outcome: "failed", error: "Delivery unconfirmed (timed out)." });
+			}, RECEIPT_TIMEOUT_MS);
+			timer.unref();
+			this.#pending.set(id, {
+				resolve: receipt => resolve({ ...receipt, to: address }),
+				timer,
+			});
+			this.#emit({
+				t: "send_remote",
+				id,
+				machine: to.machine,
+				...(to.pid !== undefined ? { toPid: to.pid } : {}),
+				to: to.id ?? MAIN_AGENT_ID,
+				from,
+				body,
+				...(progress ? { progress } : {}),
+			});
+			return promise;
+		}
+		if (to.pid === undefined || !this.#peers.has(to.pid)) {
 			return Promise.resolve({
 				to: address,
 				outcome: "failed",
@@ -133,6 +204,7 @@ export class AgentMesh {
 	/** A person submitted input to this instance; see {@link WakeBudget.attended}. */
 	noteUserInput(): void {
 		this.#wakes.attended();
+		this.#emit({ t: "user_input" });
 	}
 
 	/** Leave the room and dispose subscriptions and pending deliveries. */
@@ -148,6 +220,7 @@ export class AgentMesh {
 	#clearConnection(): void {
 		this.#tunnel = undefined;
 		this.#peers.clear();
+		this.#remoteMachines.clear();
 		const lease = this.#lease;
 		this.#lease = undefined;
 		if (lease) void this.#client?.release(lease).catch(() => {});
@@ -276,6 +349,9 @@ export class AgentMesh {
 			case "peer":
 				this.#peers.set(message.peer.pid, message.peer);
 				return;
+			case "remote_roster":
+				this.#remoteMachines = new Map(message.machines.map(machine => [machine.machineUuid, machine]));
+				return;
 			case "receipt": {
 				const pending = this.#pending.get(message.id);
 				if (!pending) return;
@@ -292,7 +368,11 @@ export class AgentMesh {
 
 	async #deliver(message: Extract<MeshDown, { t: "deliver" }>): Promise<void> {
 		let receipt: IrcDeliveryReceipt;
-		if (!message.progress && !this.#wakes.spend(message.fromPid)) {
+		const wakeKey: string | number =
+			message.fromMachine !== undefined
+				? `remote:${message.fromMachine.toLowerCase()}`
+				: (message.fromPid ?? "unknown");
+		if (!message.progress && !this.#wakes.spend(wakeKey)) {
 			receipt = {
 				to: message.to,
 				outcome: "failed",
@@ -300,7 +380,8 @@ export class AgentMesh {
 			};
 		} else {
 			const sender: PeerAddress = {
-				pid: message.fromPid,
+				...(message.fromMachine !== undefined ? { machine: message.fromMachine } : {}),
+				...(message.fromPid !== undefined ? { pid: message.fromPid } : {}),
 				...(message.from === MAIN_AGENT_ID ? {} : { id: message.from }),
 			};
 			const fromLabel = this.label(sender);

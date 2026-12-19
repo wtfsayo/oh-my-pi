@@ -17,7 +17,7 @@ import type { IrcDeliveryReceipt } from "./irc-types";
 /** Daemon module kind and `caps` key. */
 export const AGENT_MESH_KIND = "agents";
 /** Bumped on incompatible changes to the messages below. */
-export const AGENT_MESH_VERSION = 3;
+export const AGENT_MESH_VERSION = 4;
 /** Key of the one room unit, in the global scope. */
 export const AGENT_MESH_ROOM_KEY = "room";
 
@@ -54,17 +54,65 @@ export interface MeshPeer extends MeshState {
 	pid: number;
 }
 
+/** One session advertised by a paired remote machine over federation presence. */
+export interface MeshRemoteSession {
+	instanceId: string;
+	agentId: string;
+	displayName: string;
+	status: string;
+	pid?: number;
+	project?: string;
+	cwd?: string;
+	title?: string;
+}
+
+/** One paired remote machine as bridged into the local agent mesh. */
+export interface MeshRemoteMachine {
+	machineUuid: string;
+	alias: string;
+	displayName: string;
+	endpoint: string;
+	online: boolean;
+	acl: {
+		presence: boolean;
+		message: boolean;
+		revive: boolean;
+	};
+	sessions: MeshRemoteSession[];
+}
+
 /** Instance → room. */
 export type MeshUp =
 	| { t: "state"; state: MeshState }
 	| { t: "send"; id: string; toPid: number; to: string; from: string; body: string; progress?: boolean }
+	| {
+			t: "send_remote";
+			id: string;
+			machine: string;
+			toPid?: number;
+			to: string;
+			from: string;
+			body: string;
+			progress?: boolean;
+	  }
+	| { t: "user_input" }
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
 
 /** Room → instance. */
 export type MeshDown =
 	| { t: "roster"; peers: MeshPeer[] }
 	| { t: "peer"; peer: MeshPeer }
-	| { t: "deliver"; id: string; fromPid: number; from: string; to: string; body: string; progress?: boolean }
+	| { t: "remote_roster"; machines: MeshRemoteMachine[] }
+	| {
+			t: "deliver";
+			id: string;
+			fromPid?: number;
+			fromMachine?: string;
+			from: string;
+			to: string;
+			body: string;
+			progress?: boolean;
+	  }
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
 
 /** Split LF-delimited JSON from a tunnel's byte stream. */
@@ -86,21 +134,40 @@ export function lineReader(onMessage: (message: unknown) => void): (chunk: Uint8
 	};
 }
 
-/** A remote mesh address: `<pid>` (its main agent) or `<pid>/<id>`. */
+/**
+ * A mesh address:
+ * - local machine: `<pid>` or `<pid>/<id>`
+ * - paired remote machine: `<pid>@<machine>`, `<pid>@<machine>/<id>`, or `@<machine>[/<id>]`
+ */
 export interface PeerAddress {
-	pid: number;
+	/** Remote paired machine alias or UUID; omitted for instances on this machine. */
+	machine?: string;
+	/** Instance PID; omitted only for `@<machine>` shorthand. */
+	pid?: number;
 	/** Agent id inside that instance; undefined means its main agent. */
 	id?: string;
 }
 
-/** Parse `<pid>` / `<pid>/<id>`; undefined for a local id. */
+/** Parse `<pid>[/<id>]` or `[<pid>]@<machine>[/<id>]`; undefined for a local id. */
 export function parsePeerAddress(address: string): PeerAddress | undefined {
-	const match = /^(\d+)(?:\/([A-Za-z0-9_.-]+))?$/.exec(address);
-	if (!match) return undefined;
-	return { pid: Number(match[1]), ...(match[2] ? { id: match[2] } : {}) };
+	const local = /^(\d+)(?:\/([A-Za-z0-9_.-]+))?$/.exec(address);
+	if (local) {
+		return { pid: Number(local[1]), ...(local[2] ? { id: local[2] } : {}) };
+	}
+	const remote = /^(\d+)?@([A-Za-z0-9_.-]+)(?:\/([A-Za-z0-9_.-]+))?$/.exec(address);
+	if (!remote) return undefined;
+	return {
+		machine: remote[2],
+		...(remote[1] ? { pid: Number(remote[1]) } : {}),
+		...(remote[3] ? { id: remote[3] } : {}),
+	};
 }
 
 /** Text form of a {@link PeerAddress}, as used for `IrcMessage.from`/`to`. */
 export function formatPeerAddress(address: PeerAddress): string {
+	if (address.machine !== undefined) {
+		const base = address.pid !== undefined ? `${address.pid}@${address.machine}` : `@${address.machine}`;
+		return address.id ? `${base}/${address.id}` : base;
+	}
 	return address.id ? `${address.pid}/${address.id}` : String(address.pid);
 }

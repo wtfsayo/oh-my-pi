@@ -120,6 +120,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.dryBalanceHelp,
 	},
 	{
+		name: "federation",
+		load: () => import("./commands/federation").then(m => m.default),
+		help: commandHelp.federationHelp,
+	},
+	{
 		name: "find",
 		load: () => import("./commands/find").then(m => m.default),
 		help: commandHelp.findHelp,

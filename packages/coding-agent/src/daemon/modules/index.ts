@@ -3,6 +3,7 @@ import type { DaemonModule } from "../module";
 import { agentsModule } from "./agents";
 import { blobModule } from "./blob";
 import { disasmModule } from "./disasm";
+import { federationModule } from "./federation";
 import { inferModule } from "./infer";
 import { judgmentModule } from "./judgment";
 import { lspModule } from "./lsp";
@@ -23,6 +24,7 @@ export const DAEMON_MODULES: readonly DaemonModule[] = [
 	speechModule,
 	predictModule,
 	agentsModule,
+	federationModule,
 	mutexModule,
 	providerSlotsModule,
 	mcpModule,

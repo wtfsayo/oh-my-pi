@@ -19,14 +19,17 @@ import {
 	type IdentityMaterial,
 } from "./identity";
 import {
+	assertAdvertisableEndpoint,
 	canonicalJson,
 	derivedFederationEndpoint,
 	DOMAINS,
+	ENDPOINT_UPDATE_TTL_MS,
 	expectSafeText,
 	fingerprintsEqual,
 	formatEndpoint,
 	FEDERATION_PROTOCOL,
 	isWildcardHost,
+	machineAliasSlug,
 	MESSAGE_TTL_MS,
 	MAX_MESSAGE_BODY_BYTES,
 	parseEndpoint,
@@ -39,6 +42,9 @@ import {
 	type AgentMessage,
 	type AgentMessageReceipt,
 	type Endpoint,
+	type EndpointProbe,
+	type EndpointUpdate,
+	type EndpointUpdateAck,
 	type PairCommit,
 	type PairConfirm,
 	type PairIdentity,
@@ -129,11 +135,16 @@ export interface RemoteAgent {
 	displayName: string;
 	status: string;
 	capabilities: PresenceAgent["capabilities"];
+	pid?: number;
+	project?: string;
+	cwd?: string;
+	title?: string;
 }
 
 export interface FederationRoster {
 	local: {
 		machineUuid: string;
+		alias: string;
 		displayName: string;
 		pairingEndpoint: string;
 		federationEndpoint: string;
@@ -141,6 +152,7 @@ export interface FederationRoster {
 	};
 	peers: Array<{
 		machineUuid: string;
+		alias: string;
 		displayName: string;
 		endpoint: string;
 		pairedAt: number;
@@ -198,7 +210,10 @@ const SAFE_PAIR_ERROR_MESSAGES: ReadonlySet<string> = new Set([
 	"Invalid presence signature",
 	"Presence replay detected",
 	"Plaintext listener only accepts pair_start and pair_confirm",
-	"Expected transport challenge, presence, or message",
+	"Expected transport challenge, presence, message, or endpoint frame",
+	"Endpoint update is expired or has an invalid validity window",
+	"Invalid endpoint update signature",
+	"Stale endpoint update sequence",
 ]);
 
 const GENERIC_PAIR_ERROR_MESSAGES: Record<string, string> = {
@@ -246,6 +261,16 @@ function agentMessageReceiptPayload(receipt: AgentMessageReceipt): Omit<AgentMes
 	return payload;
 }
 
+function endpointUpdatePayload(update: EndpointUpdate): Omit<EndpointUpdate, "signature"> {
+	const { signature: _signature, ...payload } = update;
+	return payload;
+}
+
+function endpointUpdateAckPayload(ack: EndpointUpdateAck): Omit<EndpointUpdateAck, "signature"> {
+	const { signature: _signature, ...payload } = ack;
+	return payload;
+}
+
 function certificateHash(certificate: Buffer): string {
 	return createHash("sha256").update(certificate).digest("base64url");
 }
@@ -280,6 +305,7 @@ export class FederationService {
 	#deadlines = new WeakMap<Socket, NodeJS.Timeout>();
 	#pairingStarts: number[] = [];
 	#wakes = new WakeBudget<string>();
+	#rosterListeners = new Set<() => void>();
 	#started = false;
 
 	constructor(options: FederationServiceOptions, store: PeerStore) {
@@ -322,6 +348,29 @@ export class FederationService {
 
 	get started(): boolean {
 		return this.#started;
+	}
+
+	/** Subscribe to roster changes (activation, presence, ACL updates, endpoint updates, peer removal). */
+	onRosterChange(listener: () => void): () => void {
+		this.#rosterListeners.add(listener);
+		return () => {
+			this.#rosterListeners.delete(listener);
+		};
+	}
+
+	/** Resolve an active peer by exact machineUuid, alias (case-insensitive), or unique UUID prefix. */
+	resolvePeer(selector: string): ActivePeer | undefined {
+		return this.#store.resolveActive(selector);
+	}
+
+	#emitRosterChange(): void {
+		for (const listener of this.#rosterListeners) {
+			try {
+				listener();
+			} catch (error) {
+				this.#options.logger?.debug?.("Federation roster listener failed", { error: messageOf(error) });
+			}
+		}
 	}
 
 	async start(): Promise<void> {
@@ -510,9 +559,11 @@ export class FederationService {
 
 	getRoster(): FederationRoster {
 		const now = Date.now();
+		const aliases = this.#store.activeAliasMap();
 		return {
 			local: {
 				machineUuid: this.#identity.machineUuid,
+				alias: machineAliasSlug(this.#identity.displayName, this.#identity.machineUuid),
 				displayName: this.#identity.displayName,
 				pairingEndpoint: this.pairingEndpoint,
 				federationEndpoint: this.federationEndpoint,
@@ -523,6 +574,7 @@ export class FederationService {
 				const online = Boolean(presence && presence.expiresAt > now && peer.acl.presence);
 				return {
 					machineUuid: peer.machineUuid,
+					alias: aliases.get(peer.machineUuid) ?? machineAliasSlug(peer.identity.displayName, peer.machineUuid),
 					displayName: peer.identity.displayName,
 					endpoint: peer.identity.listenEndpoint,
 					pairedAt: peer.pairedAt,
@@ -542,6 +594,7 @@ export class FederationService {
 
 	async setPeerAcl(machineUuid: string, acl: Partial<ActivePeer["acl"]>): Promise<void> {
 		await this.#store.setAcl(machineUuid, acl);
+		this.#emitRosterChange();
 	}
 
 	/** Reset wake budgets for peers this user recently messaged, matching the local mesh. */
@@ -552,6 +605,63 @@ export class FederationService {
 	async removePeer(machineUuid: string): Promise<void> {
 		await this.#store.removeActive(machineUuid);
 		this.#presenceSeqByPeer.delete(machineUuid);
+		this.#emitRosterChange();
+	}
+
+	/**
+	 * Broadcast a signed EndpointUpdate carrying this node's current pairingEndpoint to
+	 * all active peers so they update their stored endpoint without re-pairing.
+	 */
+	async announceEndpoint(): Promise<Array<{ machineUuid: string; ok: boolean; error?: string }>> {
+		this.#requireStarted();
+		const peers = this.#store.listActive();
+		if (peers.length === 0) return [];
+		const update = await this.#makeEndpointUpdate();
+		return Promise.all(
+			peers.map(async peer => {
+				try {
+					await this.#sendEndpointUpdateTo(peer, update);
+					return { machineUuid: peer.machineUuid, ok: true };
+				} catch (error) {
+					return { machineUuid: peer.machineUuid, ok: false, error: messageOf(error) };
+				}
+			}),
+		);
+	}
+
+	/**
+	 * Probe an untrusted discovery candidate for an already-paired peer: authenticates the
+	 * remote node via pinned mTLS, fetches a freshly signed EndpointUpdate, verifies the
+	 * Ed25519 signature and strictly monotonic endpointSeq, and updates the stored endpoint.
+	 */
+	async probeAndRefreshPeerEndpoint(machineUuid: string, candidatePairingEndpoint: string): Promise<boolean> {
+		this.#requireStarted();
+		const peer = this.#store.getActive(machineUuid);
+		if (!peer) return false;
+		assertAdvertisableEndpoint(candidatePairingEndpoint);
+		if (peer.identity.listenEndpoint === candidatePairingEndpoint) return false;
+		const endpoint = derivedFederationEndpoint(candidatePairingEndpoint);
+		const { channel } = await this.#connectTls(endpoint, peer.identity);
+		try {
+			const probe: EndpointProbe = {
+				kind: "endpoint_probe",
+				requesterMachineUuid: this.#identity.machineUuid,
+			};
+			channel.write(probe);
+			const response = parsePairMessage(await channel.read());
+			channel.end();
+			if (response.kind !== "endpoint_update") return false;
+			if (response.machineUuid !== peer.machineUuid) throw new Error("Endpoint update machine mismatch");
+			if (response.listenEndpoint !== candidatePairingEndpoint) {
+				throw new Error("Probed endpoint does not match signed advertisement");
+			}
+			this.#verifyEndpointUpdate(peer, response);
+			await this.#store.updateActiveEndpoint(peer.machineUuid, response.listenEndpoint, response.endpointSeq);
+			this.#emitRosterChange();
+			return true;
+		} finally {
+			channel.destroy();
+		}
 	}
 
 	/** Send one signed agent message and verify the recipient's signed delivery receipt. */
@@ -639,6 +749,79 @@ export class FederationService {
 			await this.#waitForClose(socket, channel);
 		} finally {
 			channel.destroy();
+		}
+	}
+
+	async #makeEndpointUpdate(): Promise<EndpointUpdate> {
+		const endpointSeq = await this.#store.nextEndpointSeq();
+		const sentAt = Date.now();
+		const unsigned: Omit<EndpointUpdate, "signature"> = {
+			kind: "endpoint_update",
+			machineUuid: this.#identity.machineUuid,
+			listenEndpoint: this.pairingEndpoint,
+			endpointSeq,
+			sentAt,
+			expiresAt: sentAt + ENDPOINT_UPDATE_TTL_MS,
+		};
+		return {
+			...unsigned,
+			signature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.endpointUpdate, unsigned),
+		};
+	}
+
+	async #sendEndpointUpdateTo(peer: ActivePeer, update: EndpointUpdate): Promise<void> {
+		const endpoint = derivedFederationEndpoint(peer.identity.listenEndpoint);
+		const { channel } = await this.#connectTls(endpoint, peer.identity);
+		try {
+			channel.write(update);
+			const response = parsePairMessage(await channel.read());
+			if (response.kind === "pair_error") throw new Error(`${response.code}: ${response.message}`);
+			if (response.kind !== "endpoint_update_ack") throw new Error("Expected endpoint_update_ack");
+			if (
+				response.machineUuid !== peer.machineUuid ||
+				response.peerMachineUuid !== this.#identity.machineUuid ||
+				response.listenEndpoint !== update.listenEndpoint ||
+				response.endpointSeq !== update.endpointSeq ||
+				response.signedAt > Date.now() + 30_000
+			) {
+				throw new Error("Endpoint update ack binding mismatch");
+			}
+			if (
+				!verifyEnvelope(
+					peer.identity.envelopePublicKey,
+					DOMAINS.endpointUpdateAck,
+					endpointUpdateAckPayload(response),
+					response.signature,
+				)
+			) {
+				throw new Error("Invalid endpoint update ack signature");
+			}
+			channel.end();
+		} finally {
+			channel.destroy();
+		}
+	}
+
+	#verifyEndpointUpdate(active: ActivePeer, update: EndpointUpdate): void {
+		if (update.machineUuid !== active.machineUuid) throw new Error("Unauthenticated peer");
+		assertAdvertisableEndpoint(update.listenEndpoint);
+		const now = Date.now();
+		if (
+			update.expiresAt <= now ||
+			update.sentAt > now + 30_000 ||
+			update.expiresAt - update.sentAt > ENDPOINT_UPDATE_TTL_MS
+		) {
+			throw new Error("Endpoint update is expired or has an invalid validity window");
+		}
+		if (
+			!verifyEnvelope(
+				active.identity.envelopePublicKey,
+				DOMAINS.endpointUpdate,
+				endpointUpdatePayload(update),
+				update.signature,
+			)
+		) {
+			throw new Error("Invalid endpoint update signature");
 		}
 	}
 
@@ -826,9 +1009,16 @@ export class FederationService {
 				channel.end();
 			} else if (message.kind === "message") {
 				await this.#handleAgentMessage(socket, channel, message);
+			} else if (message.kind === "endpoint_update") {
+				await this.#handleEndpointUpdate(socket, channel, message);
+			} else if (message.kind === "endpoint_probe") {
+				await this.#handleEndpointProbe(socket, channel, message);
 			} else {
 				channel.write(
-					pairError("unexpected_message", new Error("Expected transport challenge, presence, or message")),
+					pairError(
+						"unexpected_message",
+						new Error("Expected transport challenge, presence, message, or endpoint frame"),
+					),
 				);
 				channel.end();
 			}
@@ -890,6 +1080,7 @@ export class FederationService {
 		);
 		// Persist before committing so the initiator never activates a pairing this side lost.
 		const active = await this.#store.activate({ pending, identity: initiator });
+		this.#emitRosterChange();
 		channel.write(serverCommit);
 		await this.#waitForInitiatorEnd(socket);
 		channel.end();
@@ -985,6 +1176,7 @@ export class FederationService {
 				commitReceived: true,
 			}));
 			const active = await this.#store.activate({ pending, identity: responder });
+			this.#emitRosterChange();
 			channel.end();
 			await this.#sendPresenceTo(active).catch(error => {
 				this.#options.logger?.warn?.("Could not send initial presence", { error: messageOf(error) });
@@ -1170,6 +1362,35 @@ export class FederationService {
 			throw new Error("Presence replay detected");
 		}
 		await this.#store.setLastPresence(presence.machineUuid, presence);
+		this.#emitRosterChange();
+	}
+
+	async #handleEndpointUpdate(socket: TLSSocket, channel: FrameChannel, update: EndpointUpdate): Promise<void> {
+		const active = this.#authenticateActivePeer(socket);
+		this.#verifyEndpointUpdate(active, update);
+		await this.#store.updateActiveEndpoint(active.machineUuid, update.listenEndpoint, update.endpointSeq);
+		const unsigned: Omit<EndpointUpdateAck, "signature"> = {
+			kind: "endpoint_update_ack",
+			machineUuid: this.#identity.machineUuid,
+			peerMachineUuid: active.machineUuid,
+			listenEndpoint: update.listenEndpoint,
+			endpointSeq: update.endpointSeq,
+			signedAt: Date.now(),
+		};
+		channel.write({
+			...unsigned,
+			signature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.endpointUpdateAck, unsigned),
+		} satisfies EndpointUpdateAck);
+		channel.end();
+		this.#emitRosterChange();
+	}
+
+	async #handleEndpointProbe(socket: TLSSocket, channel: FrameChannel, probe: EndpointProbe): Promise<void> {
+		const active = this.#authenticateActivePeer(socket);
+		if (probe.requesterMachineUuid !== active.machineUuid) throw new Error("Unauthenticated peer");
+		const update = await this.#makeEndpointUpdate();
+		channel.write(update);
+		channel.end();
 	}
 
 	async #pairingRequest(endpoint: Endpoint, message: PairMessage): Promise<unknown> {

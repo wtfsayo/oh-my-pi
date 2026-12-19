@@ -96,6 +96,11 @@ export const gitHelp = {
 	description: "Interactive fullscreen git UI: split diff viewer, staging sidebar, and commit composer",
 } satisfies CommandMetadata;
 
+export const federationHelp = {
+	description:
+		"Manage cross-machine OMP federation: start/stop listener, discover LAN/Tailnet peers, pair machines with fingerprint verification, manage ACLs, and inspect remote agents",
+} satisfies CommandMetadata;
+
 export const findHelp = {
 	description: "Semantic search: describe a behavior, get the files and line ranges that implement it",
 } satisfies CommandMetadata;

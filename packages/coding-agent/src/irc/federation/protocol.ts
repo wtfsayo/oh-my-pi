@@ -7,6 +7,7 @@ export const PENDING_TTL_MS = 10 * 60_000;
 export const PRESENCE_TTL_MS = 120_000;
 export const PRESENCE_HEARTBEAT_MS = 30_000;
 export const MESSAGE_TTL_MS = 60_000;
+export const ENDPOINT_UPDATE_TTL_MS = 60_000;
 export const MAX_MESSAGE_BODY_BYTES = 16 * 1024;
 export const TRANSPORT_CHALLENGE_BYTES = 16;
 
@@ -19,6 +20,8 @@ export const DOMAINS = {
 	presence: "omp-federation/1:presence\0",
 	message: "omp-federation/1:message\0",
 	messageReceipt: "omp-federation/1:message-receipt\0",
+	endpointUpdate: "omp-federation/1:endpoint-update\0",
+	endpointUpdateAck: "omp-federation/1:endpoint-update-ack\0",
 } as const;
 
 export type Capability = "presence" | "message" | "revive";
@@ -120,6 +123,10 @@ export interface PresenceAgent {
 	displayName: string;
 	status: string;
 	capabilities: Capability[];
+	pid?: number;
+	project?: string;
+	cwd?: string;
+	title?: string;
 }
 
 export interface Presence {
@@ -160,6 +167,31 @@ export interface AgentMessageReceipt {
 	signature: string;
 }
 
+export interface EndpointUpdate {
+	kind: "endpoint_update";
+	machineUuid: string;
+	listenEndpoint: string;
+	endpointSeq: number;
+	sentAt: number;
+	expiresAt: number;
+	signature: string;
+}
+
+export interface EndpointUpdateAck {
+	kind: "endpoint_update_ack";
+	machineUuid: string;
+	peerMachineUuid: string;
+	listenEndpoint: string;
+	endpointSeq: number;
+	signedAt: number;
+	signature: string;
+}
+
+export interface EndpointProbe {
+	kind: "endpoint_probe";
+	requesterMachineUuid: string;
+}
+
 export type PairMessage =
 	| PairStart
 	| PairResponse
@@ -171,7 +203,10 @@ export type PairMessage =
 	| PairError
 	| Presence
 	| AgentMessage
-	| AgentMessageReceipt;
+	| AgentMessageReceipt
+	| EndpointUpdate
+	| EndpointUpdateAck
+	| EndpointProbe;
 
 export interface Endpoint {
 	host: string;
@@ -504,13 +539,21 @@ export function parsePairMessage(value: unknown): PairMessage {
 			if (!Array.isArray(value.agents) || value.agents.length > 1024) throw new Error("Invalid presence agents");
 			const agents = value.agents.map((item): PresenceAgent => {
 				if (!isRecord(item)) throw new Error("Invalid presence agent");
-				expectKeys(item, ["instanceId", "agentId", "displayName", "status", "capabilities"]);
+				expectKeys(
+					item,
+					["instanceId", "agentId", "displayName", "status", "capabilities"],
+					["pid", "project", "cwd", "title"],
+				);
 				return {
 					instanceId: expectSafeText(item.instanceId, "instanceId", 128),
 					agentId: expectSafeText(item.agentId, "agentId", 128),
 					displayName: expectSafeText(item.displayName, "displayName", 128),
 					status: expectSafeText(item.status, "status", 32),
 					capabilities: expectCapabilities(item.capabilities),
+					...(item.pid === undefined ? {} : { pid: expectEpoch(item.pid, "pid") }),
+					...(item.project === undefined ? {} : { project: expectSafeText(item.project, "project", 512) }),
+					...(item.cwd === undefined ? {} : { cwd: expectSafeText(item.cwd, "cwd", 512) }),
+					...(item.title === undefined ? {} : { title: expectSafeText(item.title, "title", 256) }),
 				};
 			});
 			const sentAt = expectEpoch(value.sentAt, "sentAt");

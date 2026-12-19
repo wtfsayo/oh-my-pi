@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { withFileLock } from "@oh-my-pi/pi-utils";
 import type { PairIdentity, PairTranscript, Presence } from "./protocol";
-import { fingerprintsEqual, PENDING_TTL_MS } from "./protocol";
+import { assertAdvertisableEndpoint, fingerprintsEqual, machineAliasSlug, PENDING_TTL_MS } from "./protocol";
 import { ensurePrivateDirectory, readJsonFile, writeJsonAtomic } from "./persistence";
 
 export interface PendingPeer {
@@ -37,6 +37,8 @@ export interface ActivePeer {
 	acl: PeerAcl;
 	lastPresence?: Presence;
 	lastSeenAt?: number;
+	/** Highest accepted signed endpoint update sequence number for this peer. */
+	endpointSeq?: number;
 }
 
 interface ReplayEntry {
@@ -53,6 +55,8 @@ interface PersistedState {
 	seenPairingIds: Record<string, number>;
 	seenMessages: Record<string, number>;
 	bootstrapEpoch: number;
+	/** Monotonic local sequence counter for signed endpoint mobility updates. */
+	endpointSeq?: number;
 }
 
 /** Fail-closed bound on remembered pairing IDs, mirroring the message replay cache. */

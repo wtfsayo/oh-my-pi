@@ -1,10 +1,11 @@
-# Federation vertical slice
+# Federation
 
-Experimental cross-machine pairing, presence, and agent-message delivery for OMP. This directory is a library and test harness, not yet a daemon module or CLI feature. Nothing starts listeners unless an embedding explicitly creates and starts `FederationService`.
+Cross-machine pairing, P2P discovery, signed endpoint mobility, presence, and agent-message delivery for OMP. Wired into the shared per-user daemon (`daemon/modules/federation.ts` ↔ `daemon/modules/agents.ts`) and exposed via `omp federation` and `agent://<pid>@<machine>`. Opt-in by default: nothing binds network listeners until `omp federation start` (or a persisted `enabled: true` config) starts the module.
 
-## Pairing
+## Discovery & pairing
 
-- Discovery is manual. The initiator needs the responder's `host:port`; there is no mDNS, broadcast, libp2p, or directory service.
+- **Untrusted candidate discovery** (`discovery.ts`): LAN mDNS / DNS-SD (`_omp-fed._tcp.local.` on UDP `224.0.0.251:5353`) and Tailnet discovery (local `tailscale status --json` plus bounded TCP probes on default pairing port `44270` and known peer ports). Discovery never grants trust or auto-pairs.
+- Manual `host:port` pairing remains supported.
 - The plaintext pairing listener uses port `P`; the mTLS federation listener uses `P+1`. Binding a wildcard address (`0.0.0.0`, `::`) requires an explicit non-wildcard `advertiseHost` (or a separate `bindEndpoint`) so peers never advertise an undialable address.
 - The responder must call `openPairingWindow()` before accepting `PairStart`.
 - `requestPair()` returns a full 256-bit transcript fingerprint. Both operators must call `approve()` with that exact fingerprint, then the initiator calls `confirmPair()`.
@@ -20,23 +21,33 @@ Presence is signed, sequenced, replay-checked, and expires after 120 seconds. Me
 
 The shared `WakeBudget` permits 20 incoming messages per peer in ten minutes; replays are rejected without spending budget and over-budget floods never enter the replay cache. `noteUserInput()` resets budgets for peers the local user recently messaged, matching the local mesh's anti-ping-pong behavior; only a verified, non-failed delivery counts as messaging a peer. Incoming mTLS connections authenticate the client certificate against active peers before checking capabilities or ACLs, returning one generic rejection to unauthenticated clients. Connections enforce absolute deadlines (10 seconds by default, 120 seconds for message delivery/receipts), bounded unread frame queues, and half-close grace timeouts. Pre-handshake TLS sockets are bounded per IP, and pre-auth error responses use an allowlist of safe protocol messages so internal errors never echo back.
 
+## Endpoint mobility
+
+Paired peers can change IP or port without re-pairing while keeping their pinned Ed25519 and P-256 keys unchanged:
+
+- **Push:** `announceEndpoint()` (`omp federation announce`) sends an Ed25519-signed `EndpointUpdate` with a strictly monotonic `endpointSeq` over pinned mTLS and verifies a signed `EndpointUpdateAck`.
+- **Pull on discovery:** when `DiscoveryManager` spots an already-paired `machineUuid` at a new endpoint, `probeAndRefreshPeerEndpoint()` authenticates the candidate over pinned mTLS, requests a freshly signed `EndpointUpdate` via `endpoint_probe`, verifies the signature and sequence, and updates only `listenEndpoint` + `endpointSeq`.
+
+## Agent mesh integration & CLI
+
+- The daemon `federation` module bridges live local `RoomUnit` sessions into `Presence` and fans out paired remote machines to local OMP sessions via `remote_roster` (`AGENT_MESH_VERSION = 4`).
+- Local sessions inspect paired remote machines with `agent://peers?remote`, `agent://peers?all`, or `agent://peers?remote&json`, and message them via `write agent://<pid>@<machine>` (or `agent://@<machine>` when the remote machine has one live session, and `agent://<pid>@<machine>/<id>` for subagents).
+- Operator CLI: `omp federation start|stop|status|discover|window|pending|pair|approve|confirm|acl|remove|roster|announce|send`.
+
 ## Current limits
 
-- No automatic discovery, daemon/CLI wiring, or production address integration with `agent://<pid>`.
-- No remote revive implementation.
-- Active peer endpoints are persisted; changing a machine's listen endpoint requires re-pairing.
-- The live harness uses fixed test recipient IDs and explicit harness control over SSH. SSH is not the A2A data channel.
+- No WAN NAT traversal / hole-punching / relay transport (LAN mDNS and Tailnet only).
+- No remote revive or remote transcript streaming (`read agent://<pid>@<machine>` returns advertised presence/status metadata only).
+- The live harness uses explicit harness control over SSH for test orchestration. SSH is not the A2A data channel.
 
 ## Verification
 
-Run the contract tests from the repository root:
+Run the federation, discovery, and daemon bridge tests from the repository root:
 
 ```sh
-bun test packages/coding-agent/test/federation-protocol.test.ts \
-  packages/coding-agent/test/federation-identity-store.test.ts \
-  packages/coding-agent/test/federation-service.test.ts \
-  packages/coding-agent/test/federation-wire-hardening.test.ts \
-  packages/coding-agent/test/federation-pairing-lifecycle.test.ts \
+bun test packages/coding-agent/test/federation-*.test.ts \
+  packages/coding-agent/test/daemon/federation-agents-bridge.test.ts \
+  packages/coding-agent/test/internal-urls/agent-protocol-nested.test.ts \
   packages/coding-agent/test/irc/wake-budget.test.ts
 ```
 

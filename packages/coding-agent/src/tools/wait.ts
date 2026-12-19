@@ -191,7 +191,7 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	for (const { to, sentAt, promised } of IrcBus.global().unansweredSends(senderId, since)) {
 		asked.add(to);
 		const peer = mesh && parsePeerAddress(to);
-		if (mesh && peer && !registry.get(to) && mesh.peer(peer.pid)) {
+		if (mesh && peer && !registry.get(to) && mesh.hasPeer(peer)) {
 			// Another instance's agent: its state is not visible here, so a live instance can still answer.
 			replies.from.push(to);
 			continue;
