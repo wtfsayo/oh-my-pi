@@ -244,7 +244,7 @@ export default class Federation extends Command {
 		"# Pair with another machine: run this on both and check that the codes match\n  omp federation pair",
 		"# Pair with one machine by name or address\n  omp federation pair studio\n  omp federation pair 100.64.0.10:44270",
 		"# See paired machines\n  omp federation status",
-		"# Let a paired machine message your agents, or unpair it\n  omp federation acl studio --message\n  omp federation remove studio",
+		"# Allow messages with a paired machine, or unpair it\n  omp federation acl studio --message\n  omp federation remove studio",
 	];
 
 	async run(): Promise<void> {

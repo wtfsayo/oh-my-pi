@@ -105,8 +105,8 @@ export function accessQuestion(kind: "message" | "revive", peer: string): PairFl
 	if (kind === "message") {
 		return {
 			lines: [
-				`Let ${peer} message your agents?`,
-				`Agents on ${peer} can send messages to sessions on this machine.`,
+				`Allow messages with ${peer}?`,
+				"Agents on the two machines can message each other once both machines allow it.",
 			],
 			yes: "Allow messages",
 			no: "Don't allow",
@@ -157,10 +157,10 @@ export function findPairedMachine(
 	return byPrefix.length === 1 ? byPrefix[0] : undefined;
 }
 
-function sessionsLine(machine: FederationMachineSummary): string {
+function sessionsCell(machine: FederationMachineSummary): string {
 	if (machine.sessions === 1) return "1 session open";
 	if (machine.sessions > 1) return `${machine.sessions} sessions open`;
-	return `no sessions open. Open omp on ${machine.displayName} to message it.`;
+	return "no sessions open";
 }
 
 /** Status lines shared by `omp federation status` and `/federation`. */
@@ -172,8 +172,8 @@ export function formatFederationState(snapshot: FederationStatusSnapshot, option
 	const rows = snapshot.machines.map(machine => [
 		machine.displayName,
 		machine.online ? "online" : "offline",
-		sessionsLine(machine),
-		machine.messaging ? "messages allowed" : "messages off",
+		sessionsCell(machine),
+		machine.messaging ? "messages allowed here" : "messages off here",
 	]);
 	const widths = rows[0].map((_, column) => Math.max(...rows.map(row => Bun.stringWidth(row[column]))));
 	const aligned = rows.map(row =>
@@ -183,7 +183,11 @@ export function formatFederationState(snapshot: FederationStatusSnapshot, option
 			)
 			.join("  "),
 	);
-	return [`Federation on as ${name}`, ...aligned.map(row => `  ${row}`)];
+	// A reachable machine with nobody to receive: the one thing left to do is open a session there.
+	const hints = snapshot.machines
+		.filter(machine => machine.online && machine.messaging && machine.sessions === 0)
+		.map(machine => `Open omp on ${machine.displayName} to message it.`);
+	return [`Federation on as ${name}`, ...aligned.map(row => `  ${row}`), ...hints];
 }
 
 function isTerminal(status: FederationPairStatus): boolean {
@@ -205,11 +209,21 @@ function stepKey(status: FederationPairStatus): string {
 	}
 }
 
-function accessLine(peer: string, alias: string, access: { message: boolean; revive: boolean }): string {
-	if (!access.message)
-		return `${peer} cannot message your agents. Change it with omp federation acl ${alias} --message.`;
-	if (access.revive) return `${peer} can message your agents and wake parked ones.`;
-	return `${peer} can message your agents. Waking parked agents is off.`;
+/**
+ * What this machine granted. The service checks the message grant on the sending and the
+ * receiving machine, so one machine's yes is not enough and the lines say so.
+ */
+function accessLines(peer: string, alias: string, access: { message: boolean; revive: boolean }): string[] {
+	if (!access.message) {
+		return [`Messages with ${peer} are off here. Change it with omp federation acl ${alias} --message.`];
+	}
+	return [
+		access.revive
+			? `Messages with ${peer} are allowed here and can wake parked agents.`
+			: `Messages with ${peer} are allowed here. Waking parked agents is off.`,
+		`They work once ${peer} allows messages too.`,
+		`Reach it at agent://@${alias}.`,
+	];
 }
 
 /** The lines a finished session ends on; `peer` is the last machine the session showed. */
@@ -219,11 +233,7 @@ function finalLines(status: FederationPairStatus, peer: PairPeer | undefined, pa
 	if (status.phase === "paired") {
 		const name = shown?.displayName ?? "the other machine";
 		const alias = shown?.alias ?? "";
-		return [
-			`Paired with ${name}.`,
-			accessLine(name, alias, status.access ?? { message: false, revive: false }),
-			`Reach it at agent://@${alias}.`,
-		];
+		return [`Paired with ${name}.`, ...accessLines(name, alias, status.access ?? { message: false, revive: false })];
 	}
 	switch (status.reason) {
 		case "rejected_there":

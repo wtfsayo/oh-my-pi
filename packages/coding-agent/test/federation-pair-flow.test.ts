@@ -206,7 +206,8 @@ describe("runPairFlow", () => {
 		expect(result.status.phase).toBe("paired");
 		expect(result.lines).toEqual([
 			"Paired with studio.",
-			"studio can message your agents. Waking parked agents is off.",
+			"Messages with studio are allowed here. Waking parked agents is off.",
+			"They work once studio allows messages too.",
 			"Reach it at agent://@studio.",
 		]);
 	});
@@ -230,7 +231,8 @@ describe("runPairFlow", () => {
 		]);
 		expect(result.lines).toEqual([
 			"Paired with studio.",
-			"studio can message your agents and wake parked ones.",
+			"Messages with studio are allowed here and can wake parked agents.",
+			"They work once studio allows messages too.",
 			"Reach it at agent://@studio.",
 		]);
 	});
@@ -259,8 +261,7 @@ describe("runPairFlow", () => {
 		expect(daemon.answers()).toEqual([{ pairingId: "p1", accept: true, access: { message: false, revive: false } }]);
 		expect(result.lines).toEqual([
 			"Paired with studio.",
-			"studio cannot message your agents. Change it with omp federation acl studio --message.",
-			"Reach it at agent://@studio.",
+			"Messages with studio are off here. Change it with omp federation acl studio --message.",
 		]);
 	});
 
@@ -490,10 +491,22 @@ describe("formatFederationState", () => {
 			snapshot({ state: "paired", running: true, local, machines: [machine({ sessions: 1 })] }),
 			{ pairCommand: PAIR },
 		);
-		expect(lines).toEqual(["Federation on as macro", "  studio  online  1 session open  messages allowed"]);
+		expect(lines).toEqual(["Federation on as macro", "  studio  online  1 session open  messages allowed here"]);
 	});
 
-	it("prints the no-sessions line naming the machine to open omp on", () => {
+	it("names the machine to open omp on when it is reachable but has no session", () => {
+		const lines = formatFederationState(
+			snapshot({ state: "paired", running: true, local, machines: [machine({ sessions: 0 })] }),
+			{ pairCommand: PAIR },
+		);
+		expect(lines).toEqual([
+			"Federation on as macro",
+			"  studio  online  no sessions open  messages allowed here",
+			"Open omp on studio to message it.",
+		]);
+	});
+
+	it("gives no open-omp hint for a machine that is offline or has messages off", () => {
 		const lines = formatFederationState(
 			snapshot({
 				state: "paired",
@@ -503,10 +516,7 @@ describe("formatFederationState", () => {
 			}),
 			{ pairCommand: PAIR },
 		);
-		expect(lines).toEqual([
-			"Federation on as macro",
-			"  studio  offline  no sessions open. Open omp on studio to message it.  messages off",
-		]);
+		expect(lines).toEqual(["Federation on as macro", "  studio  offline  no sessions open  messages off here"]);
 	});
 
 	it("aligns the columns of several machines and pluralizes sessions", () => {
@@ -537,8 +547,8 @@ describe("formatFederationState", () => {
 		// Same column edges on both rows.
 		expect(first.indexOf("online")).toBe(second.indexOf("offline"));
 		expect(first.indexOf("3 sessions open")).toBe(second.indexOf("no sessions open"));
-		expect(first.endsWith("messages allowed")).toBe(true);
-		expect(second.endsWith("messages off")).toBe(true);
-		expect(second).toContain("Open omp on laptop-long-name to message it.");
+		expect(first.endsWith("messages allowed here")).toBe(true);
+		expect(second.endsWith("messages off here")).toBe(true);
+		expect(Math.max(...lines.map(line => Bun.stringWidth(line)))).toBeLessThanOrEqual(80);
 	});
 });
