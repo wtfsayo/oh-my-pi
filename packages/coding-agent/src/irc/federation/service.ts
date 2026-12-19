@@ -22,9 +22,11 @@ import {
 	canonicalJson,
 	derivedFederationEndpoint,
 	DOMAINS,
+	expectSafeText,
 	fingerprintsEqual,
 	formatEndpoint,
 	FEDERATION_PROTOCOL,
+	isWildcardHost,
 	MESSAGE_TTL_MS,
 	MAX_MESSAGE_BODY_BYTES,
 	parseEndpoint,
@@ -33,6 +35,7 @@ import {
 	PRESENCE_HEARTBEAT_MS,
 	PRESENCE_TTL_MS,
 	randomBase64Url,
+	sanitizeSafeText,
 	type AgentMessage,
 	type AgentMessageReceipt,
 	type Endpoint,
@@ -49,7 +52,13 @@ import {
 	type Presence,
 	type PresenceAgent,
 } from "./protocol";
-import { PeerStore, type ActivePeer, type PendingPeer } from "./store";
+import { assertNoActiveKeyConflict, PeerStore, type ActivePeer, type PendingPeer } from "./store";
+
+/** The pairing a transport proof or commit is bound to. */
+interface TransportBinding {
+	pairingId: string;
+	transcriptHash: string;
+}
 
 const CONNECT_TIMEOUT_MS = 10_000;
 const MESSAGE_RESPONSE_TIMEOUT_MS = 120_000;
@@ -87,6 +96,19 @@ export interface FederationServiceOptions {
 	messageHandler?: (message: IncomingAgentMessage) => Promise<MessageDeliveryResult>;
 	logger?: FederationLogger;
 	store?: PeerStore;
+	/** Local pairing listener address; defaults to `identity.listenEndpoint`. Federation binds on port + 1. */
+	bindEndpoint?: string;
+	/** Host peers dial; defaults to the `identity.listenEndpoint` host and must not be a wildcard address. */
+	advertiseHost?: string;
+	/** Absolute connection deadlines; a peer trickling bytes cannot extend them. */
+	timeouts?: {
+		/** Connect, TLS handshake, pairing, transport, and presence exchanges. Default 10s. */
+		connectMs?: number;
+		/** One agent message from first frame to signed receipt, including the local handler. Default 120s. */
+		messageResponseMs?: number;
+		/** How long a half-closed connection waits for the peer to close. Default 1s. */
+		closeGraceMs?: number;
+	};
 }
 
 export interface PendingApproval {
@@ -147,6 +169,8 @@ const SAFE_PAIR_ERROR_MESSAGES: ReadonlySet<string> = new Set([
 	"Pairing replay cache is full",
 	"Unknown or expired pairing",
 	"Unknown responder pairing",
+	"Peer machine UUID is already paired with different keys",
+	"Peer key material is already paired under another machine UUID",
 	"Responder has not approved this fingerprint",
 	"Confirm transcript hash mismatch",
 	"Approved fingerprint no longer matches the transcript",
@@ -173,8 +197,6 @@ const SAFE_PAIR_ERROR_MESSAGES: ReadonlySet<string> = new Set([
 	"Presence is expired or has an invalid validity window",
 	"Invalid presence signature",
 	"Presence replay detected",
-	"Peer did not present a transport certificate",
-	"Peer transport certificate is not the certified pairing identity",
 	"Plaintext listener only accepts pair_start and pair_confirm",
 	"Expected transport challenge, presence, or message",
 ]);
@@ -195,7 +217,7 @@ function pairError(code: string, error: unknown, pairingId?: string): PairMessag
 		kind: "pair_error",
 		...(pairingId ? { pairingId } : {}),
 		code,
-		message: message.slice(0, 512),
+		message: sanitizeSafeText(message, 512) || "Request rejected",
 	};
 }
 
@@ -244,6 +266,9 @@ export class FederationService {
 	#store: PeerStore;
 	#pairingServer: Server | undefined;
 	#federationServer: Server | undefined;
+	#bindPairingEndpoint: Endpoint;
+	#bindFederationEndpoint: Endpoint;
+	readonly #advertiseHost: string;
 	#pairingEndpoint: Endpoint;
 	#federationEndpoint: Endpoint;
 	#pairingWindowUntil = 0;
@@ -252,6 +277,7 @@ export class FederationService {
 	#sockets = new Set<Socket>();
 	#connections = new Map<string, number>();
 	#handshakes = new Map<string, number>();
+	#deadlines = new WeakMap<Socket, NodeJS.Timeout>();
 	#pairingStarts: number[] = [];
 	#wakes = new WakeBudget<string>();
 	#started = false;
@@ -260,12 +286,21 @@ export class FederationService {
 		this.#options = options;
 		this.#identity = options.identity;
 		this.#store = store;
-		this.#pairingEndpoint = parseEndpoint(options.identity.listenEndpoint, { allowZero: true });
+		this.#bindPairingEndpoint = parseEndpoint(options.bindEndpoint ?? options.identity.listenEndpoint, {
+			allowZero: true,
+		});
+		this.#advertiseHost =
+			options.advertiseHost ?? parseEndpoint(options.identity.listenEndpoint, { allowZero: true }).host;
+		if (isWildcardHost(this.#advertiseHost)) {
+			throw new Error("Wildcard bind address requires a non-wildcard advertiseHost");
+		}
 		// Peers always derive the federation port as pairing port + 1.
-		this.#federationEndpoint =
-			this.#pairingEndpoint.port === 0
-				? { host: this.#pairingEndpoint.host, port: 0 }
-				: derivedFederationEndpoint(options.identity.listenEndpoint);
+		this.#bindFederationEndpoint =
+			this.#bindPairingEndpoint.port === 0
+				? { host: this.#bindPairingEndpoint.host, port: 0 }
+				: derivedFederationEndpoint(formatEndpoint(this.#bindPairingEndpoint));
+		this.#pairingEndpoint = { host: this.#advertiseHost, port: this.#bindPairingEndpoint.port };
+		this.#federationEndpoint = { host: this.#advertiseHost, port: this.#bindFederationEndpoint.port };
 	}
 
 	static async create(options: FederationServiceOptions): Promise<FederationService> {
@@ -291,37 +326,50 @@ export class FederationService {
 
 	async start(): Promise<void> {
 		if (this.#started) return;
-		const pairingServer = createTcpServer(socket =>
-			this.#track(socket, "pairing", () => this.#handlePairingSocket(socket)),
-		);
-		const federationServer = createTlsServer(
-			{
-				key: this.#identity.transportPrivateKeyPem,
-				cert: this.#identity.transportCertificate,
-				requestCert: true,
-				rejectUnauthorized: false,
-				minVersion: "TLSv1.2",
-			},
-			socket => this.#track(socket, "federation", () => this.#handleFederationSocket(socket)),
-		);
-		federationServer.on("connection", socket => this.#trackHandshake(socket));
-		try {
-			await this.#listen(pairingServer, this.#pairingEndpoint);
-			if (this.#pairingEndpoint.port === 0) {
-				const actualPairing = this.#address(pairingServer);
-				if (actualPairing.port >= 65_535) throw new Error("Pairing port must leave room for the federation port");
-				this.#federationEndpoint = { host: actualPairing.host, port: actualPairing.port + 1 };
+		const maxAttempts = this.#bindPairingEndpoint.port === 0 ? 8 : 1;
+		let pairingServer: Server | undefined;
+		let federationServer: Server | undefined;
+		for (let attempt = 1; ; attempt++) {
+			const nextPairing = createTcpServer(socket =>
+				this.#track(socket, "pairing", () => this.#handlePairingSocket(socket)),
+			);
+			const nextFederation = createTlsServer(
+				{
+					key: this.#identity.transportPrivateKeyPem,
+					cert: this.#identity.transportCertificate,
+					requestCert: true,
+					rejectUnauthorized: false,
+					minVersion: "TLSv1.2",
+				},
+				socket => this.#track(socket, "federation", () => this.#handleFederationSocket(socket)),
+			);
+			nextFederation.on("connection", socket => this.#trackHandshake(socket));
+			try {
+				await this.#listen(nextPairing, this.#bindPairingEndpoint);
+				if (this.#bindPairingEndpoint.port === 0) {
+					const actualPairing = this.#address(nextPairing);
+					if (actualPairing.port >= 65_535) {
+						throw Object.assign(new Error("Pairing port must leave room for the federation port"), {
+							code: "EADDRINUSE",
+						});
+					}
+					this.#bindFederationEndpoint = { host: actualPairing.host, port: actualPairing.port + 1 };
+				}
+				await this.#listen(nextFederation, this.#bindFederationEndpoint);
+				pairingServer = nextPairing;
+				federationServer = nextFederation;
+				break;
+			} catch (error) {
+				await this.#closeServer(nextPairing);
+				await this.#closeServer(nextFederation);
+				const isRetryable = attempt < maxAttempts && (error as NodeJS.ErrnoException).code === "EADDRINUSE";
+				if (!isRetryable) throw error;
 			}
-			await this.#listen(federationServer, this.#federationEndpoint);
-		} catch (error) {
-			await this.#closeServer(pairingServer);
-			await this.#closeServer(federationServer);
-			throw error;
 		}
 		this.#pairingServer = pairingServer;
 		this.#federationServer = federationServer;
-		this.#pairingEndpoint = this.#address(pairingServer);
-		this.#federationEndpoint = this.#address(federationServer);
+		this.#pairingEndpoint = { host: this.#advertiseHost, port: this.#address(pairingServer).port };
+		this.#federationEndpoint = { host: this.#advertiseHost, port: this.#address(federationServer).port };
 		this.#identity = { ...this.#identity, listenEndpoint: formatEndpoint(this.#pairingEndpoint) };
 		this.#started = true;
 		this.#presenceTimer = setInterval(() => void this.broadcastPresence(), PRESENCE_HEARTBEAT_MS);
@@ -509,9 +557,8 @@ export class FederationService {
 	/** Send one signed agent message and verify the recipient's signed delivery receipt. */
 	async sendMessage(machineUuid: string, to: string, from: string, body: string): Promise<AgentMessageReceipt> {
 		this.#requireStarted();
-		if (typeof to !== "string" || !to || to.length > 256 || typeof from !== "string" || !from || from.length > 256) {
-			throw new Error("Invalid message sender or recipient");
-		}
+		expectSafeText(from, "message sender", 256);
+		expectSafeText(to, "message recipient", 256);
 		if (typeof body !== "string" || !body || Buffer.byteLength(body) > MAX_MESSAGE_BODY_BYTES) {
 			throw new Error(`Message body must be non-empty and at most ${MAX_MESSAGE_BODY_BYTES} bytes`);
 		}
@@ -539,7 +586,7 @@ export class FederationService {
 		const { channel } = await this.#connectTls(
 			derivedFederationEndpoint(peer.identity.listenEndpoint),
 			peer.identity,
-			MESSAGE_RESPONSE_TIMEOUT_MS,
+			this.#options.timeouts?.messageResponseMs ?? MESSAGE_RESPONSE_TIMEOUT_MS,
 		);
 		try {
 			channel.write(message);
@@ -632,8 +679,16 @@ export class FederationService {
 	}
 
 	async #handlePairingSocket(socket: Socket): Promise<void> {
-		socket.setTimeout(CONNECT_TIMEOUT_MS, () => socket.destroy(new Error("Pairing connection timed out")));
-		const channel = new FrameChannel(socket);
+		this.#setDeadline(
+			socket,
+			this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS,
+			"Pairing connection timed out",
+		);
+		// One request, one response: nothing legitimate pipelines on this port.
+		const channel = new FrameChannel(socket, {
+			maxQueuedFrames: 2,
+			closeGraceMs: this.#options.timeouts?.closeGraceMs,
+		});
 		let pairingId: string | undefined;
 		try {
 			const message = parsePairMessage(await channel.read());
@@ -673,6 +728,7 @@ export class FederationService {
 		this.#pairingStarts.push(now);
 		if (start.initiator.machineUuid === this.#identity.machineUuid)
 			throw new Error("Cannot pair a machine with itself");
+		assertNoActiveKeyConflict(this.#store.listActive(), start.initiator);
 		const responderNonce = randomBase64Url(16);
 		const transcript: PairTranscript = {
 			protocol: FEDERATION_PROTOCOL,
@@ -741,14 +797,27 @@ export class FederationService {
 	}
 
 	async #handleFederationSocket(socket: TLSSocket): Promise<void> {
-		socket.setTimeout(CONNECT_TIMEOUT_MS, () => socket.destroy(new Error("Federation connection timed out")));
-		const channel = new FrameChannel(socket);
+		// The handshake is done. When the TLS socket is the raw socket itself (Bun), the
+		// deadline below replaces the handshake one; when it wraps `_parent` (Node), clear it.
+		const raw = (socket as TLSSocket & { _parent?: Socket })._parent;
+		if (raw) clearTimeout(this.#deadlines.get(raw));
+		this.#setDeadline(
+			socket,
+			this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS,
+			"Federation connection timed out",
+		);
+		const channel = new FrameChannel(socket, { closeGraceMs: this.#options.timeouts?.closeGraceMs });
 		let pairingId: string | undefined;
 		try {
 			const message = parsePairMessage(await channel.read());
-			socket.setTimeout(message.kind === "message" ? MESSAGE_RESPONSE_TIMEOUT_MS : CONNECT_TIMEOUT_MS, () =>
-				socket.destroy(new Error("Federation connection timed out")),
-			);
+			// Message handlers may wake a model; give them the full response budget.
+			if (message.kind === "message") {
+				this.#setDeadline(
+					socket,
+					this.#options.timeouts?.messageResponseMs ?? MESSAGE_RESPONSE_TIMEOUT_MS,
+					"Federation connection timed out",
+				);
+			}
 			if (message.kind === "pair_transport_challenge") {
 				pairingId = message.pairingId;
 				await this.#handleTransport(socket, channel, message);
@@ -778,43 +847,98 @@ export class FederationService {
 		channel: FrameChannel,
 		initiatorChallenge: PairTransportChallenge,
 	): Promise<void> {
-		let pending = this.#store.getPending(initiatorChallenge.pairingId);
-		if (!pending || pending.role !== "responder") throw new Error("Unknown responder pairing");
+		if (!socket.getPeerCertificate(true)?.raw) throw new Error("Unauthenticated peer");
+		const pending = this.#store.getPending(initiatorChallenge.pairingId);
+		if (!pending) {
+			// Activation persisted but the initiator never saw our commit: replay the proofs
+			// against the stored binding so it can finish, leaving the active record untouched.
+			const existing = this.#store.getActiveByPairing(
+				initiatorChallenge.pairingId,
+				initiatorChallenge.transcriptHash,
+			);
+			if (!existing) throw new Error("Unauthenticated peer");
+			this.#verifyPeerCertificate(socket, existing.identity);
+			const binding = { pairingId: initiatorChallenge.pairingId, transcriptHash: existing.transcriptHash };
+			const serverCommit = await this.#respondToTransport(
+				channel,
+				initiatorChallenge,
+				existing.identity,
+				this.identity,
+				binding,
+			);
+			channel.write(serverCommit);
+			await this.#waitForInitiatorEnd(socket);
+			channel.end();
+			await this.#sendPresenceTo(existing).catch(error => {
+				this.#options.logger?.warn?.("Could not send initial presence", { error: messageOf(error) });
+			});
+			return;
+		}
+		if (pending.role !== "responder") throw new Error("Unauthenticated peer");
+		const initiator = pending.transcript.initiator;
+		this.#verifyPeerCertificate(socket, initiator);
 		if (!pending.approved || !pending.remoteConfirmReceived) throw new Error("Pairing is not confirmed and approved");
 		if (!fingerprintsEqual(initiatorChallenge.transcriptHash, pending.transcriptHash)) {
 			throw new Error("Transport transcript hash mismatch");
 		}
-		const initiator = pending.transcript.initiator;
-		const responder = pending.transcript.responder;
-		this.#verifyPeerCertificate(socket, initiator);
-		const responderChallenge = transportChallenge();
-		const challenge: PairTransportChallenge = {
-			kind: "pair_transport_challenge",
-			pairingId: pending.pairingId,
-			transcriptHash: pending.transcriptHash,
-			challenge: responderChallenge,
-		};
-		channel.write(challenge);
-		const clientProofMessage = parsePairMessage(await channel.read());
-		if (clientProofMessage.kind !== "pair_transport_proof") throw new Error("Expected initiator transport proof");
-		this.#verifyTransportProof(clientProofMessage, initiator, responderChallenge, pending);
-		pending = await this.#store.updatePending(pending.pairingId, current => ({
-			...current,
-			transportVerified: true,
-		}));
-		const serverProof = this.#makeTransportProof(responder, initiatorChallenge.challenge, pending);
-		channel.write(serverProof);
-		const clientCommitMessage = parsePairMessage(await channel.read());
-		if (clientCommitMessage.kind !== "pair_commit") throw new Error("Expected initiator commit");
-		this.#verifyCommit(clientCommitMessage, initiator, responder, pending);
-		pending = await this.#store.updatePending(pending.pairingId, current => ({ ...current, commitReceived: true }));
-		const serverCommit = this.#makeCommit(responder, initiator, pending);
-		channel.write(serverCommit);
+		const serverCommit = await this.#respondToTransport(
+			channel,
+			initiatorChallenge,
+			initiator,
+			pending.transcript.responder,
+			pending,
+		);
+		// Persist before committing so the initiator never activates a pairing this side lost.
 		const active = await this.#store.activate({ pending, identity: initiator });
+		channel.write(serverCommit);
+		await this.#waitForInitiatorEnd(socket);
 		channel.end();
 		await this.#sendPresenceTo(active).catch(error => {
 			this.#options.logger?.warn?.("Could not send initial presence", { error: messageOf(error) });
 		});
+	}
+
+	/** Responder half of the mutual transport proofs; returns our commit once the initiator's commit verifies. */
+	async #respondToTransport(
+		channel: FrameChannel,
+		initiatorChallenge: PairTransportChallenge,
+		initiator: PairIdentity,
+		responder: PairIdentity,
+		binding: TransportBinding,
+	): Promise<PairCommit> {
+		const responderChallenge = transportChallenge();
+		channel.write({
+			kind: "pair_transport_challenge",
+			pairingId: binding.pairingId,
+			transcriptHash: binding.transcriptHash,
+			challenge: responderChallenge,
+		} satisfies PairTransportChallenge);
+		const clientProofMessage = parsePairMessage(await channel.read());
+		if (clientProofMessage.kind !== "pair_transport_proof") throw new Error("Expected initiator transport proof");
+		this.#verifyTransportProof(clientProofMessage, initiator, responderChallenge, binding);
+		channel.write(this.#makeTransportProof(responder, initiatorChallenge.challenge, binding));
+		const clientCommitMessage = parsePairMessage(await channel.read());
+		if (clientCommitMessage.kind !== "pair_commit") throw new Error("Expected initiator commit");
+		this.#verifyCommit(clientCommitMessage, initiator, responder, binding);
+		return this.#makeCommit(responder, initiator, binding);
+	}
+
+	/**
+	 * The initiator ends its side only after activating on our commit; presence sent
+	 * before then would be refused as coming from an unknown peer. The federation
+	 * socket's absolute deadline bounds the wait.
+	 */
+	async #waitForInitiatorEnd(socket: TLSSocket): Promise<void> {
+		if (socket.destroyed || socket.readableEnded) return;
+		const ended = Promise.withResolvers<void>();
+		socket.once("end", ended.resolve);
+		socket.once("close", ended.resolve);
+		try {
+			await ended.promise;
+		} finally {
+			socket.off("end", ended.resolve);
+			socket.off("close", ended.resolve);
+		}
 	}
 
 	async #establishTransport(pending: PendingPeer): Promise<ActivePeer> {
@@ -822,6 +946,11 @@ export class FederationService {
 		const responder = pending.transcript.responder;
 		const endpoint = derivedFederationEndpoint(responder.listenEndpoint);
 		const { channel } = await this.#connectTls(endpoint, responder);
+		const readResponder = async (): Promise<PairMessage> => {
+			const message = parsePairMessage(await channel.read());
+			if (message.kind === "pair_error") throw new Error(`${message.code}: ${message.message}`);
+			return message;
+		};
 		try {
 			const initiatorChallenge = transportChallenge();
 			channel.write({
@@ -830,7 +959,7 @@ export class FederationService {
 				transcriptHash: pending.transcriptHash,
 				challenge: initiatorChallenge,
 			} satisfies PairTransportChallenge);
-			const responderChallengeMessage = parsePairMessage(await channel.read());
+			const responderChallengeMessage = await readResponder();
 			if (
 				responderChallengeMessage.kind !== "pair_transport_challenge" ||
 				responderChallengeMessage.pairingId !== pending.pairingId ||
@@ -839,7 +968,7 @@ export class FederationService {
 				throw new Error("Invalid responder transport challenge");
 			}
 			channel.write(this.#makeTransportProof(initiator, responderChallengeMessage.challenge, pending));
-			const responderProofMessage = parsePairMessage(await channel.read());
+			const responderProofMessage = await readResponder();
 			if (responderProofMessage.kind !== "pair_transport_proof")
 				throw new Error("Expected responder transport proof");
 			this.#verifyTransportProof(responderProofMessage, responder, initiatorChallenge, pending);
@@ -848,7 +977,7 @@ export class FederationService {
 				transportVerified: true,
 			}));
 			channel.write(this.#makeCommit(initiator, responder, pending));
-			const responderCommitMessage = parsePairMessage(await channel.read());
+			const responderCommitMessage = await readResponder();
 			if (responderCommitMessage.kind !== "pair_commit") throw new Error("Expected responder commit");
 			this.#verifyCommit(responderCommitMessage, responder, initiator, pending);
 			pending = await this.#store.updatePending(pending.pairingId, current => ({
@@ -866,11 +995,11 @@ export class FederationService {
 		}
 	}
 
-	#makeTransportProof(identity: PairIdentity, challenge: string, pending: PendingPeer): PairTransportProof {
+	#makeTransportProof(identity: PairIdentity, challenge: string, binding: TransportBinding): PairTransportProof {
 		const unsigned: Omit<PairTransportProof, "signature"> = {
 			kind: "pair_transport_proof",
-			pairingId: pending.pairingId,
-			transcriptHash: pending.transcriptHash,
+			pairingId: binding.pairingId,
+			transcriptHash: binding.transcriptHash,
 			challenge,
 			machineUuid: identity.machineUuid,
 			transportPublicKeyHash: identity.transportPublicKeyHash,
@@ -887,11 +1016,11 @@ export class FederationService {
 		proof: PairTransportProof,
 		expectedIdentity: PairIdentity,
 		expectedChallenge: string,
-		pending: PendingPeer,
+		binding: TransportBinding,
 	): void {
 		if (
-			proof.pairingId !== pending.pairingId ||
-			!fingerprintsEqual(proof.transcriptHash, pending.transcriptHash) ||
+			proof.pairingId !== binding.pairingId ||
+			!fingerprintsEqual(proof.transcriptHash, binding.transcriptHash) ||
 			proof.challenge !== expectedChallenge ||
 			proof.machineUuid !== expectedIdentity.machineUuid ||
 			!fingerprintsEqual(proof.transportPublicKeyHash, expectedIdentity.transportPublicKeyHash) ||
@@ -907,11 +1036,11 @@ export class FederationService {
 		}
 	}
 
-	#makeCommit(signer: PairIdentity, peer: PairIdentity, pending: PendingPeer): PairCommit {
+	#makeCommit(signer: PairIdentity, peer: PairIdentity, binding: TransportBinding): PairCommit {
 		const unsigned: Omit<PairCommit, "signature"> = {
 			kind: "pair_commit",
-			pairingId: pending.pairingId,
-			transcriptHash: pending.transcriptHash,
+			pairingId: binding.pairingId,
+			transcriptHash: binding.transcriptHash,
 			signerMachineUuid: signer.machineUuid,
 			peerMachineUuid: peer.machineUuid,
 		};
@@ -925,11 +1054,11 @@ export class FederationService {
 		commit: PairCommit,
 		expectedSigner: PairIdentity,
 		expectedPeer: PairIdentity,
-		pending: PendingPeer,
+		binding: TransportBinding,
 	): void {
 		if (
-			commit.pairingId !== pending.pairingId ||
-			!fingerprintsEqual(commit.transcriptHash, pending.transcriptHash) ||
+			commit.pairingId !== binding.pairingId ||
+			!fingerprintsEqual(commit.transcriptHash, binding.transcriptHash) ||
 			commit.signerMachineUuid !== expectedSigner.machineUuid ||
 			commit.peerMachineUuid !== expectedPeer.machineUuid
 		) {
@@ -941,14 +1070,13 @@ export class FederationService {
 	}
 
 	async #handleAgentMessage(socket: TLSSocket, channel: FrameChannel, message: AgentMessage): Promise<void> {
-		const active = this.#store.getActive(message.senderMachineUuid);
-		if (!active) throw new Error("Unknown active peer");
+		const active = this.#authenticateActivePeer(socket);
+		if (message.senderMachineUuid !== active.machineUuid) throw new Error("Unauthenticated peer");
 		if (!active.identity.capabilities.includes("message"))
 			throw new Error("Peer does not advertise message capability");
 		if (!active.acl.message) throw new Error("Message ACL is disabled for this peer");
 		if (message.recipientMachineUuid !== this.#identity.machineUuid)
 			throw new Error("Message recipient machine mismatch");
-		this.#verifyPeerCertificate(socket, active.identity);
 		const now = Date.now();
 		if (
 			message.expiresAt <= now ||
@@ -967,10 +1095,14 @@ export class FederationService {
 		) {
 			throw new Error("Invalid message signature");
 		}
-		if (!(await this.#store.recordMessage(message.senderMachineUuid, message.messageId, message.expiresAt))) {
+		// Replays must not spend wake budget, and over-budget floods must not fill the replay cache.
+		if (this.#store.hasSeenMessage(message.senderMachineUuid, message.messageId, now)) {
 			throw new Error("Message replay detected");
 		}
 		if (!this.#wakes.spend(message.senderMachineUuid)) throw new Error("Message wake budget exhausted for this peer");
+		if (!(await this.#store.recordMessage(message.senderMachineUuid, message.messageId, message.expiresAt, now))) {
+			throw new Error("Message replay detected");
+		}
 		let result: MessageDeliveryResult;
 		try {
 			result = (await this.#options.messageHandler?.({
@@ -989,8 +1121,10 @@ export class FederationService {
 				result = { outcome: "failed", error: "Local message handler returned an invalid outcome" };
 			}
 		} catch (error) {
-			result = { outcome: "failed", error: messageOf(error).slice(0, 512) };
+			result = { outcome: "failed", error: messageOf(error) };
 		}
+		// Handler errors are arbitrary local text; the peer's parser rejects controls and newlines.
+		const receiptError = result.error ? sanitizeSafeText(result.error, 512) || "Delivery failed" : undefined;
 		const unsigned: Omit<AgentMessageReceipt, "signature"> = {
 			kind: "message_receipt",
 			messageId: message.messageId,
@@ -998,7 +1132,7 @@ export class FederationService {
 			recipientMachineUuid: message.recipientMachineUuid,
 			to: message.to,
 			outcome: result.outcome,
-			...(result.error ? { error: result.error.slice(0, 512) } : {}),
+			...(receiptError ? { error: receiptError } : {}),
 			signedAt: Date.now(),
 		};
 		channel.write({
@@ -1009,12 +1143,11 @@ export class FederationService {
 	}
 
 	async #handlePresence(socket: TLSSocket, presence: Presence): Promise<void> {
-		const active = this.#store.getActive(presence.machineUuid);
-		if (!active) throw new Error("Unknown active peer");
+		const active = this.#authenticateActivePeer(socket);
+		if (presence.machineUuid !== active.machineUuid) throw new Error("Unauthenticated peer");
 		if (!active.identity.capabilities.includes("presence"))
 			throw new Error("Peer does not advertise presence capability");
 		if (!active.acl.presence) throw new Error("Presence ACL is disabled for this peer");
-		this.#verifyPeerCertificate(socket, active.identity);
 		const now = Date.now();
 		if (
 			presence.expiresAt <= now ||
@@ -1042,8 +1175,8 @@ export class FederationService {
 	async #pairingRequest(endpoint: Endpoint, message: PairMessage): Promise<unknown> {
 		const socket = connectTcp({ host: endpoint.host, port: endpoint.port });
 		this.#rememberSocket(socket);
-		socket.setTimeout(CONNECT_TIMEOUT_MS, () => socket.destroy(new Error("Pairing request timed out")));
-		const channel = new FrameChannel(socket);
+		this.#setDeadline(socket, this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS, "Pairing request timed out");
+		const channel = new FrameChannel(socket, { closeGraceMs: this.#options.timeouts?.closeGraceMs });
 		try {
 			await this.#waitForConnect(socket, "connect");
 			channel.write(message);
@@ -1058,8 +1191,9 @@ export class FederationService {
 	async #connectTls(
 		endpoint: Endpoint,
 		expectedIdentity: PairIdentity,
-		responseTimeoutMs = CONNECT_TIMEOUT_MS,
+		responseTimeoutMs?: number,
 	): Promise<{ socket: TLSSocket; channel: FrameChannel }> {
+		const connectMs = this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS;
 		const socket = connectTls({
 			host: endpoint.host,
 			port: endpoint.port,
@@ -1070,12 +1204,12 @@ export class FederationService {
 			servername: "omp-federation",
 		});
 		this.#rememberSocket(socket);
-		socket.setTimeout(CONNECT_TIMEOUT_MS, () => socket.destroy(new Error("Federation connection timed out")));
-		const channel = new FrameChannel(socket);
+		this.#setDeadline(socket, connectMs, "Federation connection timed out");
+		const channel = new FrameChannel(socket, { closeGraceMs: this.#options.timeouts?.closeGraceMs });
 		try {
 			await this.#waitForConnect(socket, "secureConnect");
 			this.#verifyPeerCertificate(socket, expectedIdentity);
-			socket.setTimeout(responseTimeoutMs, () => socket.destroy(new Error("Federation response timed out")));
+			this.#setDeadline(socket, responseTimeoutMs ?? connectMs, "Federation response timed out");
 			return { socket, channel };
 		} catch (error) {
 			channel.destroy();
@@ -1103,6 +1237,46 @@ export class FederationService {
 	}
 
 	/**
+	 * Resolve the active peer pinned to the client certificate, before any claimed
+	 * machine UUID is trusted. Every failure is the same error, so unauthenticated
+	 * clients cannot probe the roster or its ACLs.
+	 */
+	#authenticateActivePeer(socket: TLSSocket): ActivePeer {
+		const raw = socket.getPeerCertificate(true)?.raw;
+		if (!raw) throw new Error("Unauthenticated peer");
+		let actualCertificateHash: string;
+		let actualPublicKeyHash: string;
+		try {
+			actualCertificateHash = certificateHash(raw);
+			actualPublicKeyHash = certificatePublicKeyHash(raw);
+		} catch {
+			throw new Error("Unauthenticated peer");
+		}
+		const active = this.#store
+			.listActive()
+			.find(
+				peer =>
+					fingerprintsEqual(actualCertificateHash, peer.identity.transportCertificateHash) &&
+					fingerprintsEqual(actualPublicKeyHash, peer.identity.transportPublicKeyHash),
+			);
+		if (!active) throw new Error("Unauthenticated peer");
+		return active;
+	}
+
+	/**
+	 * Arm or replace an absolute deadline. Unlike `socket.setTimeout`, which is an
+	 * idle timer, a peer trickling bytes cannot extend it.
+	 */
+	#setDeadline(socket: Socket, ms: number, reason: string): void {
+		const previous = this.#deadlines.get(socket);
+		if (previous) clearTimeout(previous);
+		else socket.once("close", () => clearTimeout(this.#deadlines.get(socket)));
+		const timer = setTimeout(() => socket.destroy(new Error(reason)), ms);
+		timer.unref();
+		this.#deadlines.set(socket, timer);
+	}
+
+	/**
 	 * Count pre-handshake TLS sockets per IP. The raw socket closes exactly once
 	 * whether the handshake succeeds, fails, or times out, so the count cannot leak.
 	 */
@@ -1119,7 +1293,7 @@ export class FederationService {
 			if (current <= 1) this.#handshakes.delete(key);
 			else this.#handshakes.set(key, current - 1);
 		});
-		socket.setTimeout(CONNECT_TIMEOUT_MS, () => socket.destroy(new Error("TLS handshake timed out")));
+		this.#setDeadline(socket, this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS, "TLS handshake timed out");
 	}
 
 	#track(socket: Socket, kind: "pairing" | "federation", handler: () => Promise<void>): void {
@@ -1172,7 +1346,7 @@ export class FederationService {
 		const timer = setTimeout(() => {
 			channel.destroy();
 			deferred.resolve();
-		}, CONNECT_TIMEOUT_MS);
+		}, this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS);
 		timer.unref();
 		socket.once("close", () => {
 			clearTimeout(timer);

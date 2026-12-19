@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { withFileLock } from "@oh-my-pi/pi-utils";
 import type { PairIdentity, PairTranscript, Presence } from "./protocol";
-import { PENDING_TTL_MS } from "./protocol";
+import { fingerprintsEqual, PENDING_TTL_MS } from "./protocol";
 import { ensurePrivateDirectory, readJsonFile, writeJsonAtomic } from "./persistence";
 
 export interface PendingPeer {
@@ -31,6 +31,8 @@ export interface ActivePeer {
 	machineUuid: string;
 	identity: PairIdentity;
 	transcriptHash: string;
+	/** Absent on peers activated before pairing IDs were recorded. */
+	pairingId?: string;
 	pairedAt: number;
 	acl: PeerAcl;
 	lastPresence?: Presence;
@@ -55,6 +57,9 @@ interface PersistedState {
 
 /** Fail-closed bound on remembered pairing IDs, mirroring the message replay cache. */
 export const MAX_SEEN_PAIRING_IDS = 4096;
+
+/** Fail-closed bound on remembered message IDs per sender, so one peer cannot exhaust another's cache. */
+export const MAX_SEEN_MESSAGES_PER_PEER = 512;
 
 /**
  * Migrate legacy persisted shapes (the v1 pairing-ID list had no expiry) and
@@ -87,13 +92,38 @@ function resetTransient(pending: PendingPeer): PendingPeer {
 		transportVerified: false,
 		commitReceived: false,
 		challenge: undefined,
-		localConfirmSent: false,
-		remoteConfirmReceived: false,
 	};
 }
 
 function isExpired(pending: PendingPeer, now: number): boolean {
 	return pending.expiresAt <= now;
+}
+
+export function samePeerKeys(left: PairIdentity, right: PairIdentity): boolean {
+	return (
+		left.envelopePublicKey === right.envelopePublicKey &&
+		left.transportPublicKeyHash === right.transportPublicKeyHash &&
+		left.transportCertificateHash === right.transportCertificateHash
+	);
+}
+
+/**
+ * An active machine UUID stays bound to the keys it paired with, and those keys
+ * stay bound to that UUID; re-pairing may only re-confirm the same binding.
+ */
+export function assertNoActiveKeyConflict(activePeers: readonly ActivePeer[], candidate: PairIdentity): void {
+	for (const item of activePeers) {
+		if (item.machineUuid === candidate.machineUuid) {
+			if (!samePeerKeys(item.identity, candidate))
+				throw new Error("Peer machine UUID is already paired with different keys");
+		} else if (
+			item.identity.envelopePublicKey === candidate.envelopePublicKey ||
+			item.identity.transportCertificateHash === candidate.transportCertificateHash ||
+			item.identity.transportPublicKeyHash === candidate.transportPublicKeyHash
+		) {
+			throw new Error("Peer key material is already paired under another machine UUID");
+		}
+	}
 }
 
 /** Owner-only, atomically persisted federation state. */
@@ -156,6 +186,13 @@ export class PeerStore {
 		return this.#state.active.find(item => item.machineUuid === machineUuid);
 	}
 
+	/** Active peer created by this exact pairing, for resuming a transport the initiator never saw finish. */
+	getActiveByPairing(pairingId: string, transcriptHash: string): ActivePeer | undefined {
+		return this.#state.active.find(
+			item => item.pairingId === pairingId && fingerprintsEqual(item.transcriptHash, transcriptHash),
+		);
+	}
+
 	listActive(): ActivePeer[] {
 		return [...this.#state.active];
 	}
@@ -182,6 +219,10 @@ export class PeerStore {
 			if (Object.keys(state.seenPairingIds).length >= MAX_SEEN_PAIRING_IDS) {
 				throw new Error("Pairing replay cache is full");
 			}
+			assertNoActiveKeyConflict(
+				state.active,
+				input.role === "initiator" ? input.transcript.responder : input.transcript.initiator,
+			);
 			const pending: PendingPeer = {
 				pairingId: input.pairingId,
 				transcript: input.transcript,
@@ -230,10 +271,18 @@ export class PeerStore {
 	async activate(input: { pending: PendingPeer; identity: PairIdentity; now?: number }): Promise<ActivePeer> {
 		const now = input.now ?? Date.now();
 		return this.#mutate(state => {
+			assertNoActiveKeyConflict(state.active, input.identity);
+			const existing = state.active.find(item => item.machineUuid === input.identity.machineUuid);
+			if (existing && fingerprintsEqual(existing.transcriptHash, input.pending.transcriptHash)) {
+				state.pending = state.pending.filter(item => item.pairingId !== input.pending.pairingId);
+				return existing;
+			}
+			// A new same-key re-pair starts from default grants so stale ACLs are never carried over silently.
 			const active: ActivePeer = {
 				machineUuid: input.identity.machineUuid,
 				identity: input.identity,
 				transcriptHash: input.pending.transcriptHash,
+				pairingId: input.pending.pairingId,
 				pairedAt: now,
 				acl: { presence: true, message: false, revive: false },
 			};
@@ -279,7 +328,13 @@ export class PeerStore {
 		});
 	}
 
-	/** Atomically consume a message ID. Expired entries are removed; a full cache fails closed. */
+	/** Read-only replay check; {@link recordMessage} remains the atomic gate. */
+	hasSeenMessage(senderMachineUuid: string, messageId: string, now = Date.now()): boolean {
+		const expiresAt = this.#state.seenMessages[`${senderMachineUuid}:${messageId}`];
+		return expiresAt !== undefined && expiresAt > now;
+	}
+
+	/** Atomically consume a message ID. Expired entries are removed; a sender's full cache fails closed. */
 	async recordMessage(
 		senderMachineUuid: string,
 		messageId: string,
@@ -293,7 +348,12 @@ export class PeerStore {
 			}
 			const key = `${senderMachineUuid}:${messageId}`;
 			if (state.seenMessages[key] !== undefined) return false;
-			if (Object.keys(state.seenMessages).length >= 4096) throw new Error("Message replay cache is full");
+			const prefix = `${senderMachineUuid}:`;
+			let senderEntries = 0;
+			for (const seen in state.seenMessages) {
+				if (seen.startsWith(prefix)) senderEntries++;
+			}
+			if (senderEntries >= MAX_SEEN_MESSAGES_PER_PEER) throw new Error("Message replay cache is full");
 			state.seenMessages[key] = expiresAt;
 			return true;
 		});

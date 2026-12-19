@@ -3,6 +3,12 @@
  * commands. Agent messages use the real federation mTLS service and IrcBus.
  * With --llm, each machine generates replies using its own OpenCode Go
  * credential; no credential is copied or included in harness messages.
+ *
+ * Controller mode needs the remote checkout over SSH:
+ *   --ssh-target <user@host>  (or OMP_FEDERATION_SSH_TARGET)
+ *   --remote-dir <path>       (or OMP_FEDERATION_REMOTE_DIR), the remote repository root
+ *   --remote-bun <command>    (or OMP_FEDERATION_REMOTE_BUN), default "bun"
+ *   --remote-name <name>      remote node display name, default "remote"
  */
 import * as fs from "node:fs/promises";
 import { isIP } from "node:net";
@@ -141,6 +147,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function requiredString(value: unknown, field: string): string {
 	if (typeof value !== "string" || !value) throw new Error(`Missing ${field}`);
 	return value;
+}
+
+interface RemoteOptions {
+	sshTarget: string;
+	directory: string;
+	bun: string;
+	name: string;
+}
+
+function shellQuote(value: string): string {
+	return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
 /** Hosts are interpolated into listen endpoints and an SSH command; only literal IPs are accepted. */
@@ -299,10 +316,18 @@ async function runController(
 	llm: boolean,
 	localModelId: string,
 	remoteModelId: string,
+	remoteOptions: RemoteOptions,
 ): Promise<void> {
 	if (llm && ![localModelId, remoteModelId].every(id => /^[A-Za-z0-9._-]+$/.test(id))) {
 		throw new Error("--llm requires valid --local-model and --remote-model ids");
 	}
+	// The SSH target is an ssh argument and the rest is interpolated into the remote shell command.
+	if (!/^[A-Za-z0-9._@:-]+$/.test(remoteOptions.sshTarget) || remoteOptions.sshTarget.startsWith("-")) {
+		throw new Error("--ssh-target (or OMP_FEDERATION_SSH_TARGET) must be a plain [user@]host");
+	}
+	if (!remoteOptions.directory) throw new Error("--remote-dir (or OMP_FEDERATION_REMOTE_DIR) is required");
+	if (!remoteOptions.bun) throw new Error("--remote-bun must not be empty");
+	if (!/^[A-Za-z0-9._-]+$/.test(remoteOptions.name)) throw new Error("--remote-name must be alphanumeric");
 	// remoteHost is interpolated into the SSH command below; validate both hosts as literal IPs.
 	validateHost(localHost);
 	validateHost(remoteHost);
@@ -312,8 +337,8 @@ async function runController(
 	let remoteStderr: Promise<string> | undefined;
 	try {
 		const llmArguments = llm ? ` --model ${remoteModelId} --replies 2 --tag ${tag}` : "";
-		const remoteCommand = `cd /Users/studio-mac/agent-runs/omp-pairing && bin/bun packages/coding-agent/test/federation-live.ts --node --host ${remoteHost} --name studio${llmArguments}`;
-		remote = Bun.spawn(["ssh", "mac-studio", remoteCommand], {
+		const remoteCommand = `cd ${shellQuote(remoteOptions.directory)} && ${shellQuote(remoteOptions.bun)} packages/coding-agent/test/federation-live.ts --node --host ${remoteHost} --name ${remoteOptions.name}${llmArguments}`;
+		remote = Bun.spawn(["ssh", "--", remoteOptions.sshTarget, remoteCommand], {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -397,8 +422,8 @@ async function runController(
 			if ([...localGenerations, ...remoteGenerations].some(generation => generation.outputTokens <= 0)) {
 				throw new Error("A model turn had no reported output tokens");
 			}
-			const localLabel = `mac/${localModelId}`;
-			const remoteLabel = `studio/${remoteModelId}`;
+			const localLabel = `local/${localModelId}`;
+			const remoteLabel = `${remoteOptions.name}/${remoteModelId}`;
 			const turns = [
 				{ from: localLabel, to: remoteLabel, generation: localGenerations[0] },
 				{ from: remoteLabel, to: localLabel, generation: remoteGenerations[0] },
@@ -511,6 +536,12 @@ async function main(): Promise<void> {
 		args.includes("--llm"),
 		argument(args, "--local-model", ""),
 		argument(args, "--remote-model", ""),
+		{
+			sshTarget: argument(args, "--ssh-target", process.env.OMP_FEDERATION_SSH_TARGET ?? ""),
+			directory: argument(args, "--remote-dir", process.env.OMP_FEDERATION_REMOTE_DIR ?? ""),
+			bun: argument(args, "--remote-bun", process.env.OMP_FEDERATION_REMOTE_BUN ?? "bun"),
+			name: argument(args, "--remote-name", "remote"),
+		},
 	);
 }
 

@@ -13,13 +13,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as fs from "node:fs/promises";
 import { withFileLock } from "@oh-my-pi/pi-utils";
-import { canonicalJson, DOMAINS, type Capability, type PairIdentity, type PairTranscript } from "./protocol";
+import {
+	canonicalJson,
+	DOMAINS,
+	hasDisallowedControlChars,
+	type Capability,
+	type PairIdentity,
+	type PairTranscript,
+} from "./protocol";
 import { ensurePrivateDirectory, readJsonFile, writeJsonAtomic } from "./persistence";
 
 const IDENTITY_VERSION = 1;
 const DEFAULT_VAULT_SERVICE = "sh.omp.agent";
 const DEFAULT_VAULT_NAME = "federation-identity-v1";
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const MAX_DISPLAY_NAME_LENGTH = 128;
 
 export interface IdentityMaterial {
 	version: typeof IDENTITY_VERSION;
@@ -261,6 +269,16 @@ function combine(publicRecordValue: PublicIdentityRecord, privateRecordValue: Pr
 
 export function validateIdentity(material: IdentityMaterial): void {
 	if (material.version !== IDENTITY_VERSION) throw new Error("Unsupported federation identity version");
+	if (
+		typeof material.displayName !== "string" ||
+		!material.displayName.trim() ||
+		material.displayName.length > MAX_DISPLAY_NAME_LENGTH ||
+		hasDisallowedControlChars(material.displayName)
+	) {
+		throw new Error(
+			`Federation display name must be 1-${MAX_DISPLAY_NAME_LENGTH} characters without control or bidi characters`,
+		);
+	}
 	const envelopePrivate = createPrivateKey(material.envelopePrivateKeyPem);
 	const derivedEnvelopePublic = rawPublicKey(createPublicKey(envelopePrivate));
 	if (derivedEnvelopePublic !== material.envelopePublicKey) throw new Error("Envelope private/public key mismatch");

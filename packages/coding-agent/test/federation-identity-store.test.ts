@@ -7,11 +7,18 @@ import {
 	loadOrCreateIdentity,
 	publicIdentity,
 	signEnvelope,
+	updatePublicIdentity,
 	verifyEnvelope,
 	validateIdentity,
 	type IdentityMaterial,
 } from "../src/irc/federation/identity";
-import { DOMAINS, PENDING_TTL_MS, randomBase64Url, type PairTranscript } from "../src/irc/federation/protocol";
+import {
+	DOMAINS,
+	PENDING_TTL_MS,
+	randomBase64Url,
+	type PairIdentity,
+	type PairTranscript,
+} from "../src/irc/federation/protocol";
 import { MAX_SEEN_PAIRING_IDS, PeerStore } from "../src/irc/federation/store";
 
 const temporaryDirectories: string[] = [];
@@ -42,6 +49,22 @@ function transcriptFor(identity: IdentityMaterial): PairTranscript {
 		initiator,
 		responder: { ...initiator, machineUuid: randomBase64Url(16), displayName: "responder" },
 	};
+}
+
+function pairTranscript(initiator: PairIdentity, responder: PairIdentity): PairTranscript {
+	return {
+		protocol: "omp-federation/1",
+		kind: "pair-transcript",
+		pairingId: randomBase64Url(16),
+		initiatorNonce: randomBase64Url(16),
+		responderNonce: randomBase64Url(16),
+		initiator,
+		responder,
+	};
+}
+
+async function modeOf(target: string): Promise<number> {
+	return (await fs.stat(target)).mode & 0o777;
 }
 
 afterEach(async () => {
@@ -102,6 +125,67 @@ describe("federation identity", () => {
 			}),
 		).toThrow("Transport private/public key mismatch");
 	});
+
+	it("rejects display names that are empty, oversized, or carry control or bidi characters", async () => {
+		const directory = await temporaryDirectory();
+		const identity = await makeIdentity(directory, "one");
+		validateIdentity({ ...identity, displayName: "Studio Mac ✓" });
+		for (const displayName of [
+			"",
+			"   ",
+			"x".repeat(129),
+			"evil\u202eexe",
+			"line\nbreak",
+			"zero\u200fwidth",
+			"c1\u0085",
+		]) {
+			expect(() => validateIdentity({ ...identity, displayName })).toThrow("Federation display name");
+		}
+	});
+
+	it("keeps an existing identity-file directory's mode and makes only new directories owner-only", async () => {
+		const root = await temporaryDirectory();
+		await fs.chmod(root, 0o755);
+		const shared = path.join(root, "shared");
+		await fs.mkdir(shared, { mode: 0o755 });
+		await fs.chmod(shared, 0o755);
+		const stateDir = path.join(root, "state");
+		const identityFile = path.join(shared, "identity.json");
+		await loadOrCreateIdentity({ stateDir, identityFile, listenEndpoint: "127.0.0.1:0", displayName: "one" });
+		expect(await modeOf(shared)).toBe(0o755);
+		expect(await modeOf(identityFile)).toBe(0o600);
+		expect(await modeOf(stateDir)).toBe(0o700);
+		expect(await modeOf(path.join(stateDir, "federation"))).toBe(0o700);
+
+		const nestedFile = path.join(root, "nested", "deeper", "identity.json");
+		await loadOrCreateIdentity({
+			stateDir,
+			identityFile: nestedFile,
+			listenEndpoint: "127.0.0.1:0",
+			displayName: "two",
+		});
+		expect(await modeOf(path.join(root, "nested"))).toBe(0o700);
+		expect(await modeOf(path.join(root, "nested", "deeper"))).toBe(0o700);
+		expect(await modeOf(nestedFile)).toBe(0o600);
+		expect(await modeOf(root)).toBe(0o755);
+	});
+
+	it("refuses to replace an identity file that is a symlink", async () => {
+		const root = await temporaryDirectory();
+		const identity = await makeIdentity(root, "one");
+		const target = path.join(root, "target.json");
+		await fs.writeFile(target, "{}", { mode: 0o600 });
+		const linked = path.join(root, "linked-identity.json");
+		await fs.symlink(target, linked);
+		await expect(
+			updatePublicIdentity(
+				{ stateDir: root, identityFile: linked, listenEndpoint: "127.0.0.1:4100", displayName: "one" },
+				identity,
+			),
+		).rejects.toThrow("Refusing symlinked state file");
+		expect(await fs.readFile(target, "utf8")).toBe("{}");
+		expect((await fs.lstat(linked)).isSymbolicLink()).toBeTrue();
+	});
 });
 
 describe("federation peer store", () => {
@@ -135,6 +219,77 @@ describe("federation peer store", () => {
 		});
 		const stateMode = (await fs.stat(path.join(directory, "federation", "state.json"))).mode & 0o777;
 		expect(stateMode).toBe(0o600);
+	});
+
+	it("binds active machine UUIDs to their keys and records the activating pairing", async () => {
+		const directory = await temporaryDirectory();
+		const local = publicIdentity(await makeIdentity(directory, "local"));
+		const peer = publicIdentity(await makeIdentity(await temporaryDirectory(), "peer"));
+		const other = publicIdentity(await makeIdentity(await temporaryDirectory(), "other"));
+		const store = await PeerStore.open(directory);
+		const first = pairTranscript(local, peer);
+		const firstPending = await store.createPending({
+			pairingId: first.pairingId,
+			transcript: first,
+			transcriptHash: randomBase64Url(32),
+			role: "initiator",
+		});
+		const active = await store.activate({ pending: firstPending, identity: peer });
+		expect(active.pairingId).toBe(first.pairingId);
+		const reopened = await PeerStore.open(directory);
+		expect(reopened.getActiveByPairing(first.pairingId, firstPending.transcriptHash)?.machineUuid).toBe(
+			peer.machineUuid,
+		);
+		expect(reopened.getActiveByPairing(first.pairingId, randomBase64Url(32))).toBeUndefined();
+		expect(reopened.getActiveByPairing(randomBase64Url(16), firstPending.transcriptHash)).toBeUndefined();
+
+		const spoofed: PairIdentity = { ...other, machineUuid: peer.machineUuid };
+		const reused: PairIdentity = { ...peer, machineUuid: other.machineUuid };
+		const reusedEnvelope: PairIdentity = { ...other, envelopePublicKey: peer.envelopePublicKey };
+		const createFor = (remote: PairIdentity, role: "initiator" | "responder") => {
+			const transcript = role === "initiator" ? pairTranscript(local, remote) : pairTranscript(remote, local);
+			return reopened.createPending({
+				pairingId: transcript.pairingId,
+				transcript,
+				transcriptHash: randomBase64Url(32),
+				role,
+			});
+		};
+		await expect(createFor(spoofed, "initiator")).rejects.toThrow(
+			"Peer machine UUID is already paired with different keys",
+		);
+		await expect(createFor(spoofed, "responder")).rejects.toThrow(
+			"Peer machine UUID is already paired with different keys",
+		);
+		await expect(createFor(reused, "responder")).rejects.toThrow(
+			"Peer key material is already paired under another machine UUID",
+		);
+		await expect(createFor(reusedEnvelope, "initiator")).rejects.toThrow(
+			"Peer key material is already paired under another machine UUID",
+		);
+
+		// Activation re-checks the binding: a legitimate pending record cannot activate swapped keys.
+		const otherPending = await createFor(other, "initiator");
+		await expect(reopened.activate({ pending: otherPending, identity: spoofed })).rejects.toThrow(
+			"Peer machine UUID is already paired with different keys",
+		);
+		await expect(reopened.activate({ pending: otherPending, identity: reused })).rejects.toThrow(
+			"Peer key material is already paired under another machine UUID",
+		);
+		expect(reopened.getActive(peer.machineUuid)?.identity).toEqual(peer);
+
+		// Re-pairing with the same keys is allowed and starts from default grants.
+		await reopened.setAcl(peer.machineUuid, { message: true });
+		const repairPending = await createFor({ ...peer, listenEndpoint: "127.0.0.1:4100" }, "initiator");
+		const repaired = await reopened.activate({
+			pending: repairPending,
+			identity: { ...peer, listenEndpoint: "127.0.0.1:4100" },
+		});
+		expect(repaired.pairingId).toBe(repairPending.pairingId);
+		expect(repaired.identity.listenEndpoint).toBe("127.0.0.1:4100");
+		expect(repaired.acl).toEqual({ presence: true, message: false, revive: false });
+		expect(reopened.listActive()).toHaveLength(1);
+		expect(reopened.getActiveByPairing(first.pairingId, firstPending.transcriptHash)).toBeUndefined();
 	});
 
 	it("rejects presence replay across reopen", async () => {

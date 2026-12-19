@@ -1,17 +1,14 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
 import { connect as connectTcp, type Socket } from "node:net";
-import * as os from "node:os";
 import * as path from "node:path";
 import { connect as connectTls } from "node:tls";
 import { FrameChannel } from "../src/irc/federation/frames";
-import { loadOrCreateIdentity, signEnvelope, type IdentityMaterial } from "../src/irc/federation/identity";
+import { loadOrCreateIdentity, signEnvelope } from "../src/irc/federation/identity";
 import {
 	derivedFederationEndpoint,
 	DOMAINS,
 	parsePairMessage,
 	PRESENCE_TTL_MS,
-	type Capability,
 	type Presence,
 } from "../src/irc/federation/protocol";
 import {
@@ -23,77 +20,9 @@ import { IrcBus } from "../src/irc/bus";
 import type { IrcMessage } from "../src/irc/irc-types";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import { WAKE_BUDGET } from "../src/irc/wake-budget";
+import { makeNode, pairNodes, stopTrackedNodes, trackNode, waitFor } from "./helpers/federation-test-helpers";
 
-const nodes: Array<{ directory: string; service: FederationService }> = [];
-
-async function makeNode(
-	name: string,
-	agentName = `${name}-agent`,
-	messageHandler?: FederationServiceOptions["messageHandler"],
-	capabilities?: Capability[],
-): Promise<{
-	directory: string;
-	identity: IdentityMaterial;
-	service: FederationService;
-}> {
-	const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-federation-${name}-`));
-	const identity = await loadOrCreateIdentity({
-		stateDir: directory,
-		identityFile: path.join(directory, "identity.json"),
-		listenEndpoint: "127.0.0.1:0",
-		displayName: name,
-		...(capabilities ? { capabilities } : {}),
-	});
-	const service = await FederationService.create({
-		stateDir: directory,
-		identity,
-		agents: () => [
-			{
-				instanceId: `${name}-instance`,
-				agentId: "coding-agent",
-				displayName: agentName,
-				status: "idle",
-				capabilities: ["presence"],
-			},
-		],
-		...(messageHandler ? { messageHandler } : {}),
-	});
-	await service.start();
-	nodes.push({ directory, service });
-	return { directory, identity, service };
-}
-
-async function waitFor(predicate: () => boolean, label: string): Promise<void> {
-	const deadline = Date.now() + 5_000;
-	while (!predicate()) {
-		if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
-		await Bun.sleep(25);
-	}
-}
-
-async function pairNodes(a: { service: FederationService }, b: { service: FederationService }): Promise<string> {
-	b.service.openPairingWindow();
-	const pending = await a.service.requestPair(b.service.pairingEndpoint);
-	const responderPending = b.service.listPending().find(item => item.pairingId === pending.pairingId);
-	expect(responderPending?.fingerprint).toBe(pending.fingerprint);
-	await a.service.approve(pending.pairingId, pending.fingerprint);
-	await b.service.approve(pending.pairingId, pending.fingerprint);
-	await a.service.confirmPair(pending.pairingId);
-	await waitFor(
-		() => a.service.getRoster().peers[0]?.online === true && b.service.getRoster().peers[0]?.online === true,
-		"mutual presence",
-	);
-	return pending.pairingId;
-}
-
-afterEach(async () => {
-	await Promise.allSettled(
-		nodes.splice(0).map(async node => {
-			await node.service.stop();
-			await fs.rm(node.directory, { recursive: true, force: true });
-		}),
-	);
-});
+afterEach(stopTrackedNodes);
 
 describe("federation service", () => {
 	it("pairs with explicit approval and exchanges signed presence", async () => {
@@ -153,7 +82,7 @@ describe("federation service", () => {
 			],
 		});
 		await restarted.start();
-		nodes.push({ directory: a.directory, service: restarted });
+		trackNode({ directory: a.directory, service: restarted });
 		expect(restarted.getRoster().peers).toHaveLength(1);
 		await restarted.broadcastPresence();
 		await waitFor(

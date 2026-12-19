@@ -200,6 +200,28 @@ export function derivedFederationEndpoint(listenEndpoint: string): Endpoint {
 	return { host: endpoint.host, port: endpoint.port + 1 };
 }
 
+/** True for bind-any addresses in any spelling (`0`, `0x0`, `::0000`, `::ffff:0.0.0.0`, ...). */
+export function isWildcardHost(host: string): boolean {
+	const bare = host.trim().replace(/^\[(.*)\]$/, "$1");
+	if (bare === "" || bare === "*") return true;
+	let hostname: string;
+	try {
+		// WHATWG URL parsing canonicalizes IPv4 shorthand and every IPv6 spelling.
+		hostname = new URL(`http://${bare.includes(":") ? `[${bare}]` : bare}/`).hostname;
+	} catch {
+		return false;
+	}
+	return hostname === "0.0.0.0" || hostname === "[::]" || hostname === "[::ffff:0:0]";
+}
+
+/** A pairing endpoint a peer can dial: concrete host, nonzero port, room for the derived federation port. */
+export function assertAdvertisableEndpoint(text: string): Endpoint {
+	const endpoint = parseEndpoint(text, { allowZero: false });
+	if (endpoint.port >= 65_535) throw new Error("Pairing port must leave room for the federation port");
+	if (isWildcardHost(endpoint.host)) throw new Error("Advertised listenEndpoint must not be a wildcard address");
+	return endpoint;
+}
+
 export function randomBase64Url(bytes = 16): string {
 	return Buffer.from(crypto.getRandomValues(new Uint8Array(bytes))).toString("base64url");
 }
@@ -220,6 +242,43 @@ function hasLoneSurrogate(text: string): boolean {
 		}
 	}
 	return false;
+}
+
+/** C0/C1 controls, DEL, line/paragraph separators, and bidi overrides that can forge terminal or UI text. */
+const CONTROL_OR_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/;
+const CONTROL_OR_BIDI_GLOBAL_RE = new RegExp(CONTROL_OR_BIDI_RE.source, "g");
+const LONE_SURROGATE_GLOBAL_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+export function hasDisallowedControlChars(text: string): boolean {
+	return CONTROL_OR_BIDI_RE.test(text);
+}
+
+/** Single-line display text from a peer: non-blank, bounded, valid UTF-16, no control or bidi characters. */
+export function expectSafeText(value: unknown, field: string, maxLength: number): string {
+	if (
+		typeof value !== "string" ||
+		value.length === 0 ||
+		value.length > maxLength ||
+		value.trim().length === 0 ||
+		hasLoneSurrogate(value) ||
+		hasDisallowedControlChars(value)
+	) {
+		throw new Error(`Invalid ${field}`);
+	}
+	return value;
+}
+
+/** Coerce local text into a value {@link expectSafeText} accepts, or "" when nothing printable is left. */
+export function sanitizeSafeText(text: string, maxLength: number): string {
+	let result = text.replace(CONTROL_OR_BIDI_GLOBAL_RE, " ").replace(LONE_SURROGATE_GLOBAL_RE, " ").trim();
+	if (result.length > maxLength) {
+		result = result.slice(0, maxLength);
+		const last = result.charCodeAt(result.length - 1);
+		// Never split a surrogate pair at the cut.
+		if (last >= 0xd800 && last <= 0xdbff) result = result.slice(0, -1);
+		result = result.trimEnd();
+	}
+	return result;
 }
 
 function expectKeys(
@@ -286,10 +345,10 @@ export function parsePairIdentity(value: unknown): PairIdentity {
 		"capabilities",
 	]);
 	if (value.protocolVersion !== FEDERATION_PROTOCOL) throw new Error("Unsupported federation protocol");
-	parseEndpoint(expectString(value.listenEndpoint, "listenEndpoint", 512), { allowZero: true });
+	assertAdvertisableEndpoint(expectString(value.listenEndpoint, "listenEndpoint", 512));
 	return {
 		machineUuid: expectBase64Url(value.machineUuid, "machineUuid", 16),
-		displayName: expectString(value.displayName, "displayName", 128),
+		displayName: expectSafeText(value.displayName, "displayName", 128),
 		listenEndpoint: value.listenEndpoint as string,
 		protocolVersion: FEDERATION_PROTOCOL,
 		envelopePublicKey: expectBase64Url(value.envelopePublicKey, "envelopePublicKey", 32),
@@ -427,8 +486,8 @@ export function parsePairMessage(value: unknown): PairMessage {
 			return {
 				kind: "pair_error",
 				...(value.pairingId === undefined ? {} : { pairingId: expectBase64Url(value.pairingId, "pairingId", 16) }),
-				code: expectString(value.code, "error code", 128),
-				message: expectString(value.message, "error message", 512),
+				code: expectSafeText(value.code, "error code", 128),
+				message: expectSafeText(value.message, "error message", 512),
 			};
 		}
 		case "presence": {
@@ -447,10 +506,10 @@ export function parsePairMessage(value: unknown): PairMessage {
 				if (!isRecord(item)) throw new Error("Invalid presence agent");
 				expectKeys(item, ["instanceId", "agentId", "displayName", "status", "capabilities"]);
 				return {
-					instanceId: expectString(item.instanceId, "instanceId", 128),
-					agentId: expectString(item.agentId, "agentId", 128),
-					displayName: expectString(item.displayName, "displayName", 128),
-					status: expectString(item.status, "status", 32),
+					instanceId: expectSafeText(item.instanceId, "instanceId", 128),
+					agentId: expectSafeText(item.agentId, "agentId", 128),
+					displayName: expectSafeText(item.displayName, "displayName", 128),
+					status: expectSafeText(item.status, "status", 32),
 					capabilities: expectCapabilities(item.capabilities),
 				};
 			});
@@ -491,8 +550,8 @@ export function parsePairMessage(value: unknown): PairMessage {
 				messageId: expectBase64Url(value.messageId, "messageId", 16),
 				senderMachineUuid: expectBase64Url(value.senderMachineUuid, "senderMachineUuid", 16),
 				recipientMachineUuid: expectBase64Url(value.recipientMachineUuid, "recipientMachineUuid", 16),
-				from: expectString(value.from, "message sender", 256),
-				to: expectString(value.to, "message recipient", 256),
+				from: expectSafeText(value.from, "message sender", 256),
+				to: expectSafeText(value.to, "message recipient", 256),
 				body,
 				sentAt,
 				expiresAt,
@@ -527,9 +586,9 @@ export function parsePairMessage(value: unknown): PairMessage {
 				messageId: expectBase64Url(value.messageId, "messageId", 16),
 				senderMachineUuid: expectBase64Url(value.senderMachineUuid, "senderMachineUuid", 16),
 				recipientMachineUuid: expectBase64Url(value.recipientMachineUuid, "recipientMachineUuid", 16),
-				to: expectString(value.to, "message recipient", 256),
+				to: expectSafeText(value.to, "message recipient", 256),
 				outcome: value.outcome,
-				...(value.error === undefined ? {} : { error: expectString(value.error, "receipt error", 512) }),
+				...(value.error === undefined ? {} : { error: expectSafeText(value.error, "receipt error", 512) }),
 				signedAt: expectEpoch(value.signedAt, "signedAt"),
 				signature: expectBase64Url(value.signature, "signature", 64),
 			};

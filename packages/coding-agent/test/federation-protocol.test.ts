@@ -4,11 +4,17 @@ import {
 	derivedFederationEndpoint,
 	fingerprintsEqual,
 	formatEndpoint,
+	isWildcardHost,
 	parseEndpoint,
+	parsePairIdentity,
 	parsePairMessage,
 	parseStrictJson,
 	randomBase64Url,
+	sanitizeSafeText,
+	type AgentMessage,
+	type AgentMessageReceipt,
 	type PairIdentity,
+	type Presence,
 } from "../src/irc/federation/protocol";
 
 const identity: PairIdentity = {
@@ -24,6 +30,58 @@ const identity: PairIdentity = {
 	transportCertificateHash: Buffer.alloc(32, 4).toString("base64url"),
 	transportKeyEpoch: 1,
 	capabilities: ["presence"],
+};
+
+/** ESC, newline, CR, NUL, DEL, C1 CSI, line separator, RLO, RLI, ALM: each can forge terminal or UI text. */
+const UNSAFE_TEXT = [
+	"evil\u001b[31m",
+	"two\nlines",
+	"cr\rhere",
+	"nul\u0000",
+	"del\u007f",
+	"c1\u009b31m",
+	"ls\u2028",
+	"rlo\u202egnp.exe",
+	"rli\u2067x",
+	"alm\u061cx",
+];
+
+const presence: Presence = {
+	kind: "presence",
+	machineUuid: identity.machineUuid,
+	bootstrapEpoch: 1,
+	presenceSeq: 1,
+	sentAt: 1_000,
+	expiresAt: 2_000,
+	agents: [
+		{ instanceId: "instance", agentId: "agent", displayName: "Agent", status: "idle", capabilities: ["presence"] },
+	],
+	signature: Buffer.alloc(64, 5).toString("base64url"),
+};
+
+const message: AgentMessage = {
+	kind: "message",
+	messageId: Buffer.alloc(16, 6).toString("base64url"),
+	senderMachineUuid: identity.machineUuid,
+	recipientMachineUuid: Buffer.alloc(16, 7).toString("base64url"),
+	from: "main",
+	to: "Remote",
+	body: "line one\nline two",
+	sentAt: 1_000,
+	expiresAt: 2_000,
+	signature: Buffer.alloc(64, 8).toString("base64url"),
+};
+
+const receipt: AgentMessageReceipt = {
+	kind: "message_receipt",
+	messageId: message.messageId,
+	senderMachineUuid: message.senderMachineUuid,
+	recipientMachineUuid: message.recipientMachineUuid,
+	to: "Remote",
+	outcome: "failed",
+	error: "handler failed",
+	signedAt: 1_500,
+	signature: Buffer.alloc(64, 9).toString("base64url"),
 };
 
 describe("federation protocol", () => {
@@ -62,6 +120,82 @@ describe("federation protocol", () => {
 		expect(() => parsePairMessage({ ...start, extra: true })).toThrow("Unknown field");
 		expect(() => parsePairMessage({ ...start, pairingId: "not+base64url" })).toThrow();
 		expect(() => parsePairMessage({ ...start, kind: "presence" })).toThrow();
+	});
+
+	it("rejects control, line-break, and bidi characters in peer display text", () => {
+		const agent = presence.agents[0]!;
+		for (const text of UNSAFE_TEXT) {
+			expect(() => parsePairIdentity({ ...identity, displayName: text })).toThrow("Invalid displayName");
+			for (const field of ["instanceId", "agentId", "displayName", "status"] as const) {
+				expect(() => parsePairMessage({ ...presence, agents: [{ ...agent, [field]: text }] })).toThrow(
+					`Invalid ${field}`,
+				);
+			}
+			expect(() => parsePairMessage({ ...message, from: text })).toThrow("Invalid message sender");
+			expect(() => parsePairMessage({ ...message, to: text })).toThrow("Invalid message recipient");
+			expect(() => parsePairMessage({ ...receipt, error: text })).toThrow("Invalid receipt error");
+			expect(() => parsePairMessage({ kind: "pair_error", code: "rejected", message: text })).toThrow(
+				"Invalid error message",
+			);
+			expect(() => parsePairMessage({ kind: "pair_error", code: text, message: "rejected" })).toThrow(
+				"Invalid error code",
+			);
+		}
+		expect(() => parsePairIdentity({ ...identity, displayName: "   " })).toThrow("Invalid displayName");
+		// Message bodies are free-form multiline text.
+		expect(parsePairMessage(message)).toEqual(message);
+		expect(parsePairMessage(presence)).toEqual(presence);
+		expect(parsePairMessage(receipt)).toEqual(receipt);
+		expect(parsePairIdentity({ ...identity, displayName: "Büro 😀 machine" }).displayName).toBe("Büro 😀 machine");
+	});
+
+	it("sanitizes local error text into a value the peer parser accepts", () => {
+		const error = sanitizeSafeText(`line one\nline two\u001b[0m\u202e ${"x".repeat(600)}`, 512);
+		expect(parsePairMessage({ ...receipt, error })).toMatchObject({ error });
+		expect(error.length).toBeLessThanOrEqual(512);
+		expect(error.startsWith("line one line two [0m")).toBeTrue();
+		// A cut through a surrogate pair must not leave a lone surrogate behind.
+		const emoji = sanitizeSafeText(`${"a".repeat(511)}😀`, 512);
+		expect(emoji).toBe("a".repeat(511));
+		expect(sanitizeSafeText("\n\u001b\u202e", 512)).toBe("");
+	});
+
+	it("rejects wildcard, zero, and last-port advertised endpoints", () => {
+		for (const host of [
+			"0.0.0.0",
+			"::",
+			"::0",
+			"::0000",
+			"0:0:0:0:0:0:0:0",
+			"0000:0000:0000:0000:0000:0000:0000:0000",
+			"*",
+			"",
+			"0",
+			"::ffff:0.0.0.0",
+		]) {
+			expect(isWildcardHost(host)).toBeTrue();
+		}
+		for (const host of ["127.0.0.1", "::1", "192.168.1.20", "fd00::1", "studio.local"]) {
+			expect(isWildcardHost(host)).toBeFalse();
+		}
+		for (const listenEndpoint of [
+			"0.0.0.0:47831",
+			"[::]:47831",
+			"[0:0:0:0:0:0:0:0]:47831",
+			"127.0.0.1:0",
+			"127.0.0.1:65535",
+		]) {
+			expect(() => parsePairIdentity({ ...identity, listenEndpoint })).toThrow();
+			expect(() =>
+				parsePairMessage({
+					kind: "pair_start",
+					pairingId: randomBase64Url(16),
+					initiatorNonce: randomBase64Url(16),
+					initiator: { ...identity, listenEndpoint },
+				}),
+			).toThrow();
+		}
+		expect(parsePairIdentity({ ...identity, listenEndpoint: "[::1]:65534" }).listenEndpoint).toBe("[::1]:65534");
 	});
 
 	it("compares only canonical 256-bit fingerprints", () => {
