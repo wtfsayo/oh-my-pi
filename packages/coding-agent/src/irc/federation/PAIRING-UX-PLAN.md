@@ -78,7 +78,7 @@ No new TUI components. The flow is existing parts with new copy.
 - [ ] `pair`: start the service if stopped, open the window, discover, then either begin a request or join the one already waiting from that machine.
 - [ ] `pair_status`, `pair_answer`, `pair_cancel` so both front ends drive the same steps.
 - [ ] `status` reports distinct states: off; on, not paired; paired, messaging off; paired, no live sessions; paired, online.
-- [ ] Confirm federation returns after a reboot once any session spawns the daemon. Not tested yet.
+- [ ] Confirm federation returns after a real reboot. A daemon restart restores it with the same identity (checked 2026-12-19 in an isolated daemon directory: kill the daemon, run `status`, it reports running). A reboot adds a locked Keychain and a network that is not up yet, and nothing spawns the daemon until an `omp` command or session runs.
 - [ ] When the Keychain is locked (SSH), say so in one line and name the `--identity-file` flag. No silent fallback to a key on disk.
 
 ### Terminal front end (`commands/federation.ts`)
@@ -89,6 +89,7 @@ No new TUI components. The flow is existing parts with new copy.
 
 ### Slash front end (`slash-commands/builtin-collaboration.ts`)
 
+- [ ] Design the code dialog and the two access dialogs in Paper, light and dark, before the TUI code. `~/.claude/guides/design-engineering.md` requires it for any rendered change.
 - [ ] `/federation` with `start`, `pair`, `status`, `stop`, `remove`. Bare `/federation` prints the state and the next command.
 - [ ] `pair` and `remove` with several candidates open a selector. One candidate is preselected.
 - [ ] Code check and the two access questions as `showHookConfirm` dialogs. Default answers: message yes, wake parked agents no.
@@ -104,7 +105,7 @@ No new TUI components. The flow is existing parts with new copy.
 - [ ] Slash tests under `test/slash-commands/`: each verb reaches the same daemon method as its CLI twin.
 - [ ] Drive `/federation pair` in a PTY, keyboard only, at 80 and 60 columns: off, waiting, code shown, "no", timeout, paired.
 - [ ] Live run on MacBook Pro and Mac Studio: pair from a terminal on one and a session on the other, then a message round trip, a remote read and a remote revive.
-- [ ] Two sessions on one machine still see each other in `agent://peers` with no pairing. Not yet run on this build.
+- [ ] Two sessions on one machine still message each other with no pairing. Passed on `de9f14ca5c` (2026-12-19): one session wrote to another's `agent://<pid>` and the message arrived. Run it again after the handshake change. `agent://peers` lists only sessions in the same project; `agent://peers?all` lists every project.
 - [ ] Review gates before the PR: `emil-ui-review`, `emil-unslop-code`, `differential-review:diff-review`, and the security review in `~/.claude/guides/security.md` for the handshake.
 - [ ] Update this folder's `README.md` and `docs/cli-reference.md`, then delete this file.
 
@@ -114,7 +115,6 @@ No new TUI components. The flow is existing parts with new copy.
 - A status-line segment for federation. Add one later, shaped like the `collab` segment in `ui/status/segments.ts:886`, if the state proves hard to see.
 - Unsolicited pair requests and desktop notifications. Rule 4 removes the need.
 
-## Open decisions
+## Open decision
 
-1. `~/.claude/guides/design-engineering.md` asks for a Paper design before any visual change. This plan adds no new component, only copy in existing dialogs, so the proposal is to skip Paper unless a new component turns out to be needed.
-2. Two identical commands instead of the three sketched earlier (`start` twice, then `pair`). `start` stays for turning federation back on after `stop`.
+Two identical commands instead of the three sketched earlier (`start` twice, then `pair`). `start` stays for turning federation back on after `stop`.
