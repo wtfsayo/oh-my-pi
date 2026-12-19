@@ -97,6 +97,40 @@ function pidTarget(url: InternalUrl): PidTarget | undefined {
 	};
 }
 
+function remoteMachineLines(machines: MeshRemoteMachine[]): string {
+	return machines
+		.map(machine => {
+			const state = machine.online ? "online" : "offline";
+			const msgAcl = machine.acl.message
+				? "message: allowed"
+				: `presence-only (enable: omp federation acl ${machine.alias} --message)`;
+			const heading = `### @${machine.alias} (${machine.displayName} · ${state} · ${msgAcl})`;
+			if (!machine.online) return heading;
+			if (machine.sessions.length === 0) {
+				return `${heading}\n- agent://@${machine.alias} (no active omp sessions advertised)`;
+			}
+			const rows = machine.sessions.map(session => {
+				const addr =
+					session.pid !== undefined
+						? session.agentId && session.agentId !== MAIN_AGENT_ID
+							? `agent://${session.pid}@${machine.alias}/${session.agentId}`
+							: `agent://${session.pid}@${machine.alias}`
+						: session.agentId && session.agentId !== MAIN_AGENT_ID
+							? `agent://@${machine.alias}/${session.agentId}`
+							: `agent://@${machine.alias}`;
+				const label =
+					session.title ?? (session.displayName !== `omp-${session.pid}` ? session.displayName : undefined);
+				const head = `- ${addr} (${session.status})${label ? `: ${label}` : ""}`;
+				const details: string[] = [];
+				if (session.cwd) details.push(`cwd ${session.cwd}`);
+				else if (session.project) details.push(`project ${session.project}`);
+				return details.length > 0 ? `${head}\n  ${details.join(" · ")}` : head;
+			});
+			return `${heading}\n${rows.join("\n")}`;
+		})
+		.join("\n\n");
+}
+
 /**
  * One roster entry per instance: `- agent://<pid> (<status>): <title>`, then
  * what that instance advertises of its cwd, session and last activity.
@@ -634,6 +668,56 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				};
 			},
 		});
+	}
+
+	#resolveRemotePeer(url: InternalUrl, target: PidTarget): InternalResource {
+		const machineSelector = target.address.machine!;
+		const machine = agentMesh()?.remoteMachine(machineSelector);
+		if (!machine) {
+			throw new Error(
+				`Unknown paired remote machine "${machineSelector}". List remote machines with agent://peers?remote`,
+			);
+		}
+		if (target.segments.length > 0) {
+			throw new Error("Remote federated agents do not expose local JSON output paths.");
+		}
+		const address = formatPeerAddress(target.address);
+		const matchingSessions = machine.sessions.filter(session => {
+			if (target.address.pid !== undefined && session.pid !== target.address.pid) return false;
+			if (target.address.id !== undefined && session.agentId !== target.address.id) return false;
+			return true;
+		});
+		const lines = [
+			`# agent://${address}`,
+			`Machine: ${machine.displayName} (@${machine.alias}, ${machine.online ? "online" : "offline"})`,
+			`Endpoint: ${machine.endpoint}`,
+			`Message ACL: ${machine.acl.message ? "allowed" : "disabled"}`,
+		];
+		if (matchingSessions.length > 0) {
+			lines.push("", "## Advertised sessions");
+			for (const session of matchingSessions) {
+				const label = session.title ? `: ${session.title}` : "";
+				const meta = [session.cwd ? `cwd ${session.cwd}` : session.project ? `project ${session.project}` : ""]
+					.filter(Boolean)
+					.join(" · ");
+				lines.push(`- ${session.instanceId} (${session.status})${label}${meta ? ` — ${meta}` : ""}`);
+			}
+		} else if (machine.online) {
+			lines.push("", "No matching active session is currently advertised in presence.");
+		}
+		lines.push(
+			"",
+			`Remote transcripts are stored on ${machine.displayName}. Use \`write agent://${address}\` to send a message.`,
+		);
+		const content = `${lines.join("\n")}\n`;
+		return {
+			url: url.href,
+			content,
+			contentType: "text/markdown",
+			size: Buffer.byteLength(content, "utf-8"),
+			notes: [`Federated machine: @${machine.alias} (${machine.online ? "online" : "offline"})`],
+			shape: "document",
+		};
 	}
 
 	async #resolveOutput(url: InternalUrl, target: OutputTarget): Promise<InternalResource> {

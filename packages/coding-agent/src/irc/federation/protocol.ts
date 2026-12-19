@@ -257,6 +257,25 @@ export function assertAdvertisableEndpoint(text: string): Endpoint {
 	return endpoint;
 }
 
+/** Deterministic URL-safe machine alias derived from display name (falling back to machine UUID). */
+export function machineAliasSlug(displayName: string, machineUuid: string): string {
+	const trimmed = displayName.trim().replace(/\.local$/i, "");
+	const slug = trimmed
+		.toLowerCase()
+		.replace(/[^a-z0-9-]+/g, "-")
+		.replace(/-+/g, "-")
+		.replace(/^-|-$/g, "")
+		.slice(0, 32)
+		.replace(/-$/g, "");
+	if (slug) return slug;
+	return (
+		machineUuid
+			.toLowerCase()
+			.replace(/[^a-z0-9]/g, "")
+			.slice(0, 8) || "peer"
+	);
+}
+
 export function randomBase64Url(bytes = 16): string {
 	return Buffer.from(crypto.getRandomValues(new Uint8Array(bytes))).toString("base64url");
 }
@@ -634,6 +653,60 @@ export function parsePairMessage(value: unknown): PairMessage {
 				...(value.error === undefined ? {} : { error: expectSafeText(value.error, "receipt error", 512) }),
 				signedAt: expectEpoch(value.signedAt, "signedAt"),
 				signature: expectBase64Url(value.signature, "signature", 64),
+			};
+		}
+		case "endpoint_update": {
+			expectKeys(value, [
+				"kind",
+				"machineUuid",
+				"listenEndpoint",
+				"endpointSeq",
+				"sentAt",
+				"expiresAt",
+				"signature",
+			]);
+			const listenEndpoint = expectSafeText(value.listenEndpoint, "listenEndpoint", 256);
+			assertAdvertisableEndpoint(listenEndpoint);
+			const sentAt = expectEpoch(value.sentAt, "sentAt");
+			const expiresAt = expectEpoch(value.expiresAt, "expiresAt");
+			if (expiresAt <= sentAt) throw new Error("Invalid endpoint update expiry");
+			return {
+				kind: "endpoint_update",
+				machineUuid: expectBase64Url(value.machineUuid, "machineUuid", 16),
+				listenEndpoint,
+				endpointSeq: expectEpoch(value.endpointSeq, "endpointSeq"),
+				sentAt,
+				expiresAt,
+				signature: expectBase64Url(value.signature, "signature", 64),
+			};
+		}
+		case "endpoint_update_ack": {
+			expectKeys(value, [
+				"kind",
+				"machineUuid",
+				"peerMachineUuid",
+				"listenEndpoint",
+				"endpointSeq",
+				"signedAt",
+				"signature",
+			]);
+			const listenEndpoint = expectSafeText(value.listenEndpoint, "listenEndpoint", 256);
+			assertAdvertisableEndpoint(listenEndpoint);
+			return {
+				kind: "endpoint_update_ack",
+				machineUuid: expectBase64Url(value.machineUuid, "machineUuid", 16),
+				peerMachineUuid: expectBase64Url(value.peerMachineUuid, "peerMachineUuid", 16),
+				listenEndpoint,
+				endpointSeq: expectEpoch(value.endpointSeq, "endpointSeq"),
+				signedAt: expectEpoch(value.signedAt, "signedAt"),
+				signature: expectBase64Url(value.signature, "signature", 64),
+			};
+		}
+		case "endpoint_probe": {
+			expectKeys(value, ["kind", "requesterMachineUuid"]);
+			return {
+				kind: "endpoint_probe",
+				requesterMachineUuid: expectBase64Url(value.requesterMachineUuid, "requesterMachineUuid", 16),
 			};
 		}
 		default:

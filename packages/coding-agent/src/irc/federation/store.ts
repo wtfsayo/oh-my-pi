@@ -201,6 +201,83 @@ export class PeerStore {
 		return [...this.#state.active];
 	}
 
+	/** Compute unique, deterministic machine aliases for all active peers. */
+	activeAliasMap(): Map<string, string> {
+		const active = this.#state.active;
+		const counts = new Map<string, number>();
+		const baseByUuid = new Map<string, string>();
+		for (const peer of active) {
+			const base = machineAliasSlug(peer.identity.displayName, peer.machineUuid);
+			baseByUuid.set(peer.machineUuid, base);
+			counts.set(base, (counts.get(base) ?? 0) + 1);
+		}
+		const aliases = new Map<string, string>();
+		for (const peer of active) {
+			const base = baseByUuid.get(peer.machineUuid)!;
+			if ((counts.get(base) ?? 0) === 1) {
+				aliases.set(peer.machineUuid, base);
+			} else {
+				const suffix = peer.machineUuid
+					.toLowerCase()
+					.replace(/[^a-z0-9]/g, "")
+					.slice(0, 6);
+				aliases.set(peer.machineUuid, `${base.slice(0, 25)}-${suffix}`);
+			}
+		}
+		return aliases;
+	}
+
+	/** Resolve an active peer by exact machineUuid, alias (case-insensitive), or unique UUID prefix (>= 8 chars). */
+	resolveActive(selector: string): ActivePeer | undefined {
+		const trimmed = selector.trim();
+		if (!trimmed) return undefined;
+		const byUuid = this.#state.active.find(peer => peer.machineUuid === trimmed);
+		if (byUuid) return byUuid;
+		const lower = trimmed.toLowerCase();
+		const aliases = this.activeAliasMap();
+		for (const peer of this.#state.active) {
+			if (aliases.get(peer.machineUuid)?.toLowerCase() === lower) return peer;
+		}
+		if (trimmed.length >= 8) {
+			const matches = this.#state.active.filter(peer => peer.machineUuid.startsWith(trimmed));
+			if (matches.length === 1) return matches[0];
+		}
+		return undefined;
+	}
+
+	/** Atomically allocate the next local monotonic endpoint sequence number. */
+	async nextEndpointSeq(): Promise<number> {
+		return this.#mutate(state => {
+			const next = (state.endpointSeq ?? 0) + 1;
+			state.endpointSeq = next;
+			return next;
+		});
+	}
+
+	/**
+	 * Update ONLY the peer's listenEndpoint and endpointSeq after verifying a signed
+	 * EndpointUpdate. Pinned keys, machineUuid, transcriptHash, and ACLs never change.
+	 */
+	async updateActiveEndpoint(machineUuid: string, listenEndpoint: string, endpointSeq: number): Promise<ActivePeer> {
+		assertAdvertisableEndpoint(listenEndpoint);
+		return this.#mutate(state => {
+			const index = state.active.findIndex(item => item.machineUuid === machineUuid);
+			if (index < 0) throw new Error("Unknown active peer");
+			const current = state.active[index];
+			if (!Number.isSafeInteger(endpointSeq) || endpointSeq <= (current.endpointSeq ?? 0)) {
+				throw new Error("Stale endpoint update sequence");
+			}
+			const updated: ActivePeer = {
+				...current,
+				identity: { ...current.identity, listenEndpoint },
+				endpointSeq,
+				lastSeenAt: Date.now(),
+			};
+			state.active[index] = updated;
+			return updated;
+		});
+	}
+
 	hasSeenPairing(pairingId: string): boolean {
 		const expiresAt = this.#state.seenPairingIds[pairingId];
 		return expiresAt !== undefined && expiresAt > Date.now();
