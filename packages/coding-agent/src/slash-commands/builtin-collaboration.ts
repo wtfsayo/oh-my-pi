@@ -28,6 +28,26 @@ import type { SlashCommandSpec } from "./types";
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "../tools/browser/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../commands/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { FederationStatusSnapshot } from "../daemon/modules/federation";
+import type { ExtensionUISelectItem } from "../extensibility/extensions/types";
+import { agentMesh } from "../irc/mesh";
+import {
+	accessQuestion,
+	CANCEL_PAIRING,
+	CHOOSE_MACHINE,
+	codeQuestion,
+	describeCandidate,
+	type FederationCall,
+	findPairedMachine,
+	formatFederationState,
+	type PairFlowUi,
+	type PairQuestion,
+	runPairFlow,
+	UNPAIR_WHICH,
+	unknownMachineLine,
+	unpairedLine,
+	unpairQuestion,
+} from "../commands/federation-pair-flow";
 
 /** Scheme-less display form of a collab browser deep link, OSC 8 linked to it. */
 function collabBrowserLink(webLink: string, label?: string): string {
@@ -123,6 +143,145 @@ const ADVISOR_TOGGLES = ["", "toggle", "on", "off"];
 const ADVISOR_USAGE = "Usage: /advisor [on|off|status|dump [raw]|configure]";
 
 /** Next `browser.headless` value for a `/browser` argument, or `undefined` for an unknown one. */
+const FEDERATION_USAGE = "Usage: /federation [pair|status|start|stop|remove] [machine]";
+const FEDERATION_PAIR_COMMAND = "/federation pair";
+const FEDERATION_STATE_METHODS: Readonly<Record<string, string>> = {
+	"": "status",
+	status: "status",
+	start: "start",
+	stop: "stop",
+};
+
+/** One `federation` daemon module call; the federation stack loads on first use, not with the TUI. */
+const federationCall: FederationCall = async <T>(method: string, params?: Record<string, unknown>): Promise<T> => {
+	const [{ daemonClient }, { FEDERATION_MODULE_KIND }] = await Promise.all([
+		import("../daemon/client"),
+		import("../daemon/modules/federation"),
+	]);
+	const client = await daemonClient();
+	return client.call<T>(FEDERATION_MODULE_KIND, method, params);
+};
+
+/** Option labels for named items; a name shared by two items gets its detail so each label picks one item. */
+function distinctLabels(names: readonly string[], details: readonly string[]): string[] {
+	return names.map((name, index) =>
+		names.indexOf(name) === names.lastIndexOf(name) ? name : `${name} (${details[index]})`,
+	);
+}
+
+/**
+ * Ask in the composer's place. Another `showHookSelector` queues behind this one, but a dialog
+ * opened straight into the composer's place (`showEditorAreaDialog`: /model, /mcp add, login)
+ * closes it without settling it, which would leave this promise pending forever. The handle is
+ * watched, and a silent close settles the question as dismissed.
+ */
+async function askInComposer(
+	ctx: InteractiveModeContext,
+	lines: readonly string[],
+	options: ExtensionUISelectItem[],
+	initialIndex: number,
+	signal: AbortSignal,
+): Promise<string | undefined> {
+	const replaced = new AbortController();
+	const before = ctx.hookSelector;
+	let shown: InteractiveModeContext["hookSelector"];
+	const watch = (): void => {
+		if (shown) {
+			if (shown.closed) replaced.abort();
+		} else if (ctx.hookSelector !== before) {
+			shown = ctx.hookSelector;
+		} else if (before?.closed) {
+			// The dialog this one queued behind was closed without settling, so this one's turn never comes.
+			replaced.abort();
+		}
+	};
+	const answer = ctx.showHookSelector(
+		lines.join("\n"),
+		options,
+		{ signal: AbortSignal.any([signal, replaced.signal]), initialIndex },
+		{ kind: "user" },
+	);
+	watch();
+	const timer = setInterval(watch, 100);
+	try {
+		return await answer;
+	} finally {
+		clearInterval(timer);
+	}
+}
+
+/** A yes/no question with `yes` first; `undefined` when dismissed. */
+async function askYesNo(
+	ctx: InteractiveModeContext,
+	question: PairQuestion,
+	preselected: boolean,
+	signal: AbortSignal,
+): Promise<boolean | undefined> {
+	const picked = await askInComposer(ctx, question.lines, [question.yes, question.no], preselected ? 0 : 1, signal);
+	if (picked === question.yes) return true;
+	if (picked === question.no) return false;
+	return undefined;
+}
+
+/** Pairing questions in the composer's place; progress holds it with a lone "Cancel pairing" so nothing opens there unexpectedly. */
+function composerPairUi(ctx: InteractiveModeContext): PairFlowUi {
+	return {
+		async progress(text, hint, signal) {
+			await askInComposer(ctx, hint ? [text, hint] : [text], [CANCEL_PAIRING], 0, signal);
+			return signal.aborted ? undefined : "cancel";
+		},
+		async chooseMachine(candidates, signal) {
+			const labels = distinctLabels(
+				candidates.map(candidate => candidate.displayName),
+				candidates.map(candidate => candidate.endpoint),
+			);
+			const options = candidates.map((candidate, index) => ({
+				label: labels[index],
+				description: describeCandidate(candidate),
+			}));
+			const picked = await askInComposer(ctx, [CHOOSE_MACHINE], options, 0, signal);
+			return picked === undefined ? undefined : candidates[labels.indexOf(picked)];
+		},
+		confirmCode: (peer, code, signal) => askYesNo(ctx, codeQuestion(peer, code), false, signal),
+		askAccess: (kind, peer, preselected, signal) => askYesNo(ctx, accessQuestion(kind, peer), preselected, signal),
+	};
+}
+
+async function pairInSession(ctx: InteractiveModeContext, target: string): Promise<void> {
+	const result = await runPairFlow(federationCall, composerPairUi(ctx), {
+		...(target ? { target } : {}),
+		pairCommand: FEDERATION_PAIR_COMMAND,
+	});
+	if (result.status.phase === "paired") ctx.showStatus(result.lines.join("\n"), { dim: false });
+	else ctx.showWarning(result.lines.join("\n"));
+}
+
+async function unpairInSession(ctx: InteractiveModeContext, selector: string): Promise<void> {
+	const status = await federationCall<FederationStatusSnapshot>("status");
+	if (status.machines.length === 0) {
+		ctx.showWarning(formatFederationState(status, { pairCommand: FEDERATION_PAIR_COMMAND }).join("\n"));
+		return;
+	}
+	let machine = selector ? findPairedMachine(status.machines, selector) : status.machines[0];
+	if (!machine) {
+		ctx.showWarning(unknownMachineLine(selector, "/federation status"));
+		return;
+	}
+	const never = new AbortController().signal;
+	if (!selector && status.machines.length > 1) {
+		const labels = distinctLabels(
+			status.machines.map(item => item.displayName),
+			status.machines.map(item => `@${item.alias}`),
+		);
+		const picked = await askInComposer(ctx, [UNPAIR_WHICH], labels, 0, never);
+		if (picked === undefined) return;
+		machine = status.machines[labels.indexOf(picked)];
+	}
+	if ((await askYesNo(ctx, unpairQuestion(machine.displayName), false, never)) !== true) return;
+	await federationCall("remove", { peer: machine.machineUuid });
+	ctx.showStatus(unpairedLine(machine.displayName));
+}
+
 function nextBrowserHeadless(arg: string, current: boolean): boolean | undefined {
 	if (!arg) return !current;
 	if (arg === "headless" || arg === "hidden") return true;
@@ -433,6 +592,59 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				await new CollabGuestLink(ctx).join(link);
 			} catch (err) {
 				ctx.showError(`Failed to join collab session: ${errorMessage(err)}`);
+			}
+		}),
+	},
+	{
+		name: "federation",
+		icon: "host",
+		description: "Pair this machine with others so their agents can message each other",
+		subcommands: subcommands({
+			pair: "Pair with another machine",
+			status: "Show paired machines",
+			start: "Turn federation on",
+			stop: "Turn federation off",
+			remove: "Unpair a machine",
+		}),
+		subcommandOptional: true,
+		allowArgs: true,
+		getTuiAutocompleteDescription: () => {
+			const machines = agentMesh()?.remoteMachines() ?? [];
+			if (machines.length === 1) return `Federation: paired with ${machines[0].displayName}`;
+			if (machines.length > 1) return `Federation: paired with ${machines.length} machines`;
+			return undefined;
+		},
+		handle: async (command, runtime) => {
+			const { verb } = parseSubcommand(command.args);
+			if (verb === "pair" || verb === "remove") {
+				return usage(
+					`/federation ${verb} needs the interactive TUI. Run ${APP_NAME} federation ${verb} in a terminal.`,
+					runtime,
+				);
+			}
+			const method = FEDERATION_STATE_METHODS[verb];
+			if (!method) return usage(FEDERATION_USAGE, runtime);
+			const status = await federationCall<FederationStatusSnapshot>(method);
+			await runtime.output(formatFederationState(status, { pairCommand: `${APP_NAME} federation pair` }).join("\n"));
+		},
+		handleTui: clearThen(async (ctx, command) => {
+			const { verb, rest } = parseSubcommand(command.args);
+			try {
+				if (verb === "pair") await pairInSession(ctx, rest);
+				else if (verb === "remove") await unpairInSession(ctx, rest);
+				else {
+					const method = FEDERATION_STATE_METHODS[verb];
+					if (!method) {
+						ctx.showWarning(FEDERATION_USAGE);
+						return;
+					}
+					const status = await federationCall<FederationStatusSnapshot>(method);
+					ctx.showStatus(formatFederationState(status, { pairCommand: FEDERATION_PAIR_COMMAND }).join("\n"), {
+						dim: false,
+					});
+				}
+			} catch (err) {
+				ctx.showError(`Federation: ${errorMessage(err)}`);
 			}
 		}),
 	},

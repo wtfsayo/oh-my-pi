@@ -148,6 +148,8 @@ export interface FederationPairStatus {
 	expiresAt?: number;
 	/** phase "choose": unpaired machines to pick from. */
 	candidates?: FederationPairCandidate[];
+	/** phase "searching": a machine that was reached but is not in pairing mode. */
+	found?: { displayName: string };
 	/** phases code, waiting, paired. */
 	peer?: { displayName: string; machineUuid: string; alias: string; endpoint: string };
 	pairingId?: string;
@@ -717,6 +719,7 @@ export class FederationDaemonModule implements DaemonModule {
 				this.#setPairView(session, {
 					phase: "searching",
 					expiresAt: session.windowExpiresAt,
+					found: { displayName: name },
 					hint: `Run \`omp federation pair\` on ${name}.`,
 				});
 				return;

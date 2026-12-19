@@ -175,11 +175,13 @@ describe("federation daemon pairing session", () => {
 			"pairing_closed hint",
 		);
 		expect(waiting.phase).toBe("searching");
+		expect(waiting.found).toEqual({ displayName: b.endpoint });
 		expect((await roster(b)).pendingCount).toBe(0);
 
 		// Beta's operator runs pair without naming a machine; alpha's next attempt gets through.
 		await daemonCall(b, "pair");
 		const shared = await waitForSharedCode(a, b);
+		expect(shared.a.found).toBeUndefined();
 		await daemonCall(a, "pair_answer", { pairingId: shared.a.pairingId, accept: true });
 		await daemonCall(b, "pair_answer", { pairingId: shared.b.pairingId, accept: true });
 		const pairedA = await waitForPairStatus(a, status => status.phase === "paired", "alpha paired");

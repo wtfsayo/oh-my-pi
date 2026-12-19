@@ -1,18 +1,37 @@
 /**
  * Manage cross-machine OMP federation through the shared per-user daemon.
  */
-import { Args, Command, Flags, renderCommandHelp } from "@oh-my-pi/pi-utils/cli";
+import { createInterface, type Interface } from "node:readline/promises";
+import { Args, CliUsageError, Command, Flags, renderCommandHelp } from "@oh-my-pi/pi-utils/cli";
 import { federationHelp as commandHelp } from "../cli/command-help";
 import { daemonClient } from "../daemon/client";
 import {
 	FEDERATION_MODULE_KIND,
-	type FederationPairStatus,
+	type FederationMachineSummary,
 	type FederationStatusSnapshot,
 } from "../daemon/modules/federation";
 import type { DiscoveredPeer } from "../irc/federation/discovery";
 import type { AgentMessageReceipt, AgentReviveReceipt } from "../irc/federation/protocol";
 import { DEFAULT_RELAY_PORT, FederationRelayServer } from "../irc/federation/relay";
 import type { AgentReadResult, FederationRoster } from "../irc/federation/service";
+import {
+	accessQuestion,
+	CHOOSE_MACHINE,
+	codeQuestion,
+	describeCandidate,
+	type FederationCall,
+	findPairedMachine,
+	formatFederationState,
+	MACHINE_NUMBER,
+	PAIR_NEEDS_TERMINAL,
+	type PairFlowUi,
+	runPairFlow,
+	unknownMachineLine,
+	unpairedLine,
+} from "./federation-pair-flow";
+
+const PAIR_COMMAND = "omp federation pair";
+const STATUS_COMMAND = "omp federation status";
 
 const ACTIONS = [
 	"status",
@@ -36,38 +55,92 @@ function writeJson(value: unknown): void {
 	process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
 
-function formatStatus(status: FederationStatusSnapshot): string {
-	if (!status.running || !status.local) {
-		return `Federation: stopped\nState dir: ${status.stateDir || "(daemon default)"}\nStart with: omp federation start\n`;
+/** Questions over readline: the same text as the session's dialogs, answered with `[y/N]`. */
+function readlinePairUi(rl: Interface): PairFlowUi {
+	let shown = "";
+	const say = (lines: string[]): void => {
+		shown = "";
+		process.stdout.write(`${lines.join("\n")}\n`);
+	};
+	const ask = async (prompt: string, signal: AbortSignal): Promise<string | undefined> => {
+		try {
+			return await rl.question(`${prompt} `, { signal });
+		} catch (error) {
+			if (!signal.aborted) throw error;
+			process.stdout.write("\n");
+			return undefined;
+		}
+	};
+	const yesNo = async (prompt: string, preselected: boolean, signal: AbortSignal): Promise<boolean | undefined> => {
+		while (true) {
+			const answer = await ask(`${prompt} ${preselected ? "[Y/n]" : "[y/N]"}`, signal);
+			if (answer === undefined) return undefined;
+			const word = answer.trim().toLowerCase();
+			if (!word) return preselected;
+			if (word === "y" || word === "yes") return true;
+			if (word === "n" || word === "no") return false;
+		}
+	};
+	return {
+		async progress(text, hint, signal) {
+			const block = hint ? `${text}\n${hint}` : text;
+			if (block !== shown) {
+				process.stdout.write(`${block}\n`);
+				shown = block;
+			}
+			if (signal.aborted) return undefined;
+			const { promise, resolve } = Promise.withResolvers<undefined>();
+			signal.addEventListener("abort", () => resolve(undefined), { once: true });
+			return promise;
+		},
+		async chooseMachine(candidates, signal) {
+			say([
+				CHOOSE_MACHINE,
+				...candidates.map(
+					(candidate, index) => `  ${index + 1}. ${candidate.displayName}  ${describeCandidate(candidate)}`,
+				),
+			]);
+			while (true) {
+				const answer = await ask(MACHINE_NUMBER, signal);
+				if (answer === undefined) return undefined;
+				const picked = candidates[Number.parseInt(answer.trim(), 10) - 1];
+				if (picked) return picked;
+			}
+		},
+		async confirmCode(peer, code, signal) {
+			const question = codeQuestion(peer, code);
+			say(question.lines);
+			return yesNo(question.prompt, false, signal);
+		},
+		async askAccess(kind, peer, preselected, signal) {
+			const question = accessQuestion(kind, peer);
+			say(question.lines);
+			return yesNo(question.prompt, preselected, signal);
+		},
+	};
+}
+
+/** `omp federation pair`: run the session at this terminal; Ctrl+C cancels it and exits 130. */
+async function pairAtTerminal(call: FederationCall, target: string | undefined): Promise<void> {
+	const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+	const interrupted = new AbortController();
+	const interrupt = (): void => interrupted.abort();
+	// Raw-mode readline reports Ctrl+C itself; the process signal covers the moments it is not reading.
+	rl.on("SIGINT", interrupt);
+	process.on("SIGINT", interrupt);
+	try {
+		const result = await runPairFlow(call, readlinePairUi(rl), {
+			target,
+			pairCommand: PAIR_COMMAND,
+			signal: interrupted.signal,
+		});
+		process.stdout.write(`${result.lines.join("\n")}\n`);
+		if (interrupted.signal.aborted) process.exitCode = 130;
+		else if (result.status.phase !== "paired") process.exitCode = 1;
+	} finally {
+		process.off("SIGINT", interrupt);
+		rl.close();
 	}
-	const lines = [
-		`Federation: running`,
-		`Machine: ${status.local.displayName} (@${status.local.alias}, ${status.local.machineUuid})`,
-		`Pairing: ${status.local.pairingEndpoint}`,
-		`Federation mTLS: ${status.local.federationEndpoint}`,
-		...(status.config.relayEndpoint
-			? [
-					`WAN Relay: ${status.config.relayEndpoint} (${status.relayConnected ? "connected" : "disconnected"}${
-						status.config.disableHolePunch ? ", relay-only" : ", holepunch+relay"
-					})`,
-				]
-			: []),
-		`Peers: ${status.peers.length} paired (${status.peers.filter(p => p.online).length} online), ${status.pendingCount} pending`,
-	];
-	for (const peer of status.peers) {
-		const acl = [
-			peer.acl.presence ? "presence" : null,
-			peer.acl.message ? "message" : null,
-			peer.acl.revive ? "revive" : null,
-		]
-			.filter(Boolean)
-			.join(",");
-		const transport = peer.lastTransport ? ` · via=${peer.lastTransport}` : "";
-		lines.push(
-			`  - @${peer.alias} (${peer.displayName}) · ${peer.online ? "online" : "offline"} · ${peer.endpoint}${transport} · acl=[${acl || "none"}] · ${peer.agents.length} agent(s)`,
-		);
-	}
-	return `${lines.join("\n")}\n`;
 }
 
 function formatDiscovered(peers: DiscoveredPeer[]): string {
@@ -81,21 +154,12 @@ function formatDiscovered(peers: DiscoveredPeer[]): string {
 	return `${lines.join("\n")}\n`;
 }
 
-function formatPairStatus(status: FederationPairStatus): string {
-	const lines = [`Pairing: ${status.phase}`];
-	if (status.peer) lines.push(`Machine: ${status.peer.displayName} (@${status.peer.alias})`);
-	if (status.code) lines.push(`Code: ${status.code.slice(0, 3)} ${status.code.slice(3)}`);
-	for (const candidate of status.candidates ?? []) {
-		lines.push(`- ${candidate.displayName} · ${candidate.endpoint} [${candidate.source}]`);
-	}
-	if (status.access) {
-		lines.push(
-			`Access: message=${status.access.message ? "on" : "off"} revive=${status.access.revive ? "on" : "off"}`,
-		);
-	}
-	if (status.error) lines.push(status.error);
-	if (status.hint) lines.push(status.hint);
-	return `${lines.join("\n")}\n`;
+/** The boolean an `--x` / `--no-x` flag pair sets, if either. */
+function flagPair(on: boolean | undefined, off: boolean | undefined, name: string): boolean | undefined {
+	if (on && off) throw new CliUsageError(`Pass --${name} or --no-${name}, not both.`);
+	if (on) return true;
+	if (off) return false;
+	return undefined;
 }
 
 function formatRoster(roster: FederationRoster): string {
@@ -136,7 +200,8 @@ export default class Federation extends Command {
 			options: [...ACTIONS],
 		}),
 		target: Args.string({
-			description: "Endpoint/discovered host (pair) or peer alias/UUID (acl/remove/send/read/revive)",
+			description:
+				"Machine to pair with, by name or host:port (pair), or a paired machine (acl/remove/send/read/revive)",
 			required: false,
 		}),
 		extra: Args.string({
@@ -176,10 +241,10 @@ export default class Federation extends Command {
 	};
 
 	static examples = [
-		"# Start federation daemon listener (auto-detects Tailscale/LAN IP + mDNS)\n  omp federation start",
-		"# Discover peers on LAN (mDNS) and Tailnet\n  omp federation discover",
-		"# Pair with another machine: run on both, then compare the code\n  omp federation pair\n  omp federation pair 100.64.0.10:44270",
-		"# Grant message ACL to a paired peer and inspect remote agents\n  omp federation acl studio --message\n  omp federation roster",
+		"# Pair with another machine: run this on both and check that the codes match\n  omp federation pair",
+		"# Pair with one machine by name or address\n  omp federation pair studio\n  omp federation pair 100.64.0.10:44270",
+		"# See paired machines\n  omp federation status",
+		"# Let a paired machine message your agents, or unpair it\n  omp federation acl studio --message\n  omp federation remove studio",
 	];
 
 	async run(): Promise<void> {
@@ -217,48 +282,83 @@ export default class Federation extends Command {
 			});
 			return;
 		}
+		if (action === "pair") {
+			if (flags.json) throw new CliUsageError(`pair has no JSON output. Run ${PAIR_COMMAND} without --json.`);
+			if (!process.stdin.isTTY || !process.stdout.isTTY) throw new CliUsageError(PAIR_NEEDS_TERMINAL);
+		}
+		const peerUsage: Partial<Record<FederationAction, string>> = {
+			acl: "acl needs a machine: omp federation acl <machine> --message.",
+			remove: "remove needs a machine: omp federation remove <machine>.",
+			send: "send needs a machine and a message: omp federation send <machine> <message>.",
+			read: "read needs a machine: omp federation read <machine> [target].",
+			revive: "revive needs a machine: omp federation revive <machine> [target].",
+		};
+		const missing = peerUsage[action];
+		if (missing && (!args.target || (action === "send" && !args.extra))) throw new CliUsageError(missing);
+		const acl = {
+			message: flagPair(flags.message, flags["no-message"], "message"),
+			presence: flagPair(flags.presence, flags["no-presence"], "presence"),
+			revive: flagPair(flags.revive, flags["no-revive"], "revive"),
+		};
+		if (action === "acl" && Object.values(acl).every(value => value === undefined)) {
+			throw new CliUsageError("acl needs --message, --presence or --revive (or a --no- form).");
+		}
+
 		const client = await daemonClient();
-		const call = <T>(method: string, params?: Record<string, unknown>) =>
+		const call: FederationCall = <T>(method: string, params?: Record<string, unknown>) =>
 			client.call<T>(FEDERATION_MODULE_KIND, method, params);
+		const writeState = (status: FederationStatusSnapshot): void => {
+			if (flags.json) writeJson(status);
+			else process.stdout.write(`${formatFederationState(status, { pairCommand: PAIR_COMMAND }).join("\n")}\n`);
+		};
+		/** Actions that need federation running, checked here so the daemon's refusal never surfaces as a crash. */
+		const running = async (): Promise<FederationStatusSnapshot> => {
+			const status = await call<FederationStatusSnapshot>("status");
+			if (status.state === "off") {
+				throw new CliUsageError(`Federation is off. Run ${PAIR_COMMAND} to connect another machine.`);
+			}
+			return status;
+		};
+		/** The paired machine the action names, resolved here so an unknown name is a usage error. */
+		const machine = async (): Promise<FederationMachineSummary> => {
+			const selector = args.target ?? "";
+			const found = findPairedMachine((await running()).machines, selector);
+			if (!found) throw new CliUsageError(unknownMachineLine(selector, STATUS_COMMAND));
+			return found;
+		};
 
 		switch (action) {
-			case "status": {
-				const status = await call<FederationStatusSnapshot>("status");
-				if (flags.json) writeJson(status);
-				else process.stdout.write(formatStatus(status));
+			case "status":
+				writeState(await call<FederationStatusSnapshot>("status"));
 				return;
-			}
 			case "start": {
 				const bindEndpoint = flags.bind ?? (flags.port !== undefined ? `0.0.0.0:${flags.port}` : undefined);
-				const status = await call<FederationStatusSnapshot>("start", {
-					...(flags.name ? { displayName: flags.name } : {}),
-					...(bindEndpoint ? { bindEndpoint } : {}),
-					...(flags["advertise-host"] ? { advertiseHost: flags["advertise-host"] } : {}),
-					...(flags["state-dir"] ? { stateDir: flags["state-dir"] } : {}),
-					...(flags["identity-file"] ? { identityFile: flags["identity-file"] } : {}),
-					...(flags["no-mdns"] ? { mdns: false } : {}),
-					...(flags["no-tailscale"] ? { tailscale: false } : {}),
-					...(flags.relay ? { relayEndpoint: flags.relay } : {}),
-					...(flags.stun
-						? {
-								stunServers: flags.stun
-									.split(",")
-									.map(item => item.trim())
-									.filter(Boolean),
-							}
-						: {}),
-					...(flags["no-hole-punch"] ? { disableHolePunch: true } : {}),
-				});
-				if (flags.json) writeJson(status);
-				else process.stdout.write(formatStatus(status));
+				writeState(
+					await call<FederationStatusSnapshot>("start", {
+						...(flags.name ? { displayName: flags.name } : {}),
+						...(bindEndpoint ? { bindEndpoint } : {}),
+						...(flags["advertise-host"] ? { advertiseHost: flags["advertise-host"] } : {}),
+						...(flags["state-dir"] ? { stateDir: flags["state-dir"] } : {}),
+						...(flags["identity-file"] ? { identityFile: flags["identity-file"] } : {}),
+						...(flags["no-mdns"] ? { mdns: false } : {}),
+						...(flags["no-tailscale"] ? { tailscale: false } : {}),
+						...(flags.relay ? { relayEndpoint: flags.relay } : {}),
+						...(flags.stun
+							? {
+									stunServers: flags.stun
+										.split(",")
+										.map(item => item.trim())
+										.filter(Boolean),
+								}
+							: {}),
+						...(flags["no-hole-punch"] ? { disableHolePunch: true } : {}),
+					}),
+				);
 				return;
 			}
-			case "stop": {
-				const status = await call<FederationStatusSnapshot>("stop");
-				if (flags.json) writeJson(status);
-				else process.stdout.write(formatStatus(status));
+			case "stop":
+				writeState(await call<FederationStatusSnapshot>("stop"));
 				return;
-			}
 			case "discover": {
 				const result = await call<{ peers: DiscoveredPeer[] }>("discover", {
 					...(flags.timeout !== undefined ? { timeoutMs: flags.timeout } : {}),
@@ -269,27 +369,15 @@ export default class Federation extends Command {
 				else process.stdout.write(formatDiscovered(result.peers));
 				return;
 			}
-			case "pair": {
-				const status = await call<FederationPairStatus>("pair", args.target ? { target: args.target } : {});
-				if (flags.json) writeJson(status);
-				else process.stdout.write(formatPairStatus(status));
+			case "pair":
+				await pairAtTerminal(call, args.target);
 				return;
-			}
 			case "acl": {
-				if (!args.target) {
-					throw new Error("Usage: omp federation acl <peer> [--message|--no-message] [--presence|--no-presence]");
-				}
-				const patch: Record<string, unknown> = { peer: args.target };
-				if (flags.message && flags["no-message"]) throw new Error("Cannot pass both --message and --no-message");
-				if (flags.presence && flags["no-presence"])
-					throw new Error("Cannot pass both --presence and --no-presence");
-				if (flags.revive && flags["no-revive"]) throw new Error("Cannot pass both --revive and --no-revive");
-				if (flags.message) patch.message = true;
-				else if (flags["no-message"]) patch.message = false;
-				if (flags.presence) patch.presence = true;
-				else if (flags["no-presence"]) patch.presence = false;
-				if (flags.revive) patch.revive = true;
-				else if (flags["no-revive"]) patch.revive = false;
+				const peer = await machine();
+				const patch: Record<string, unknown> = { peer: peer.machineUuid };
+				if (acl.message !== undefined) patch.message = acl.message;
+				if (acl.presence !== undefined) patch.presence = acl.presence;
+				if (acl.revive !== undefined) patch.revive = acl.revive;
 				const result = await call<{ peer: FederationRoster["peers"][number] }>("acl", patch);
 				if (flags.json) writeJson(result);
 				else {
@@ -301,19 +389,21 @@ export default class Federation extends Command {
 				return;
 			}
 			case "remove": {
-				if (!args.target) throw new Error("Usage: omp federation remove <peer>");
-				const result = await call<{ removed: string }>("remove", { peer: args.target });
+				const peer = await machine();
+				const result = await call<{ removed: string }>("remove", { peer: peer.machineUuid });
 				if (flags.json) writeJson(result);
-				else process.stdout.write(`Removed peer ${result.removed}\n`);
+				else process.stdout.write(`${unpairedLine(peer.displayName)}\n`);
 				return;
 			}
 			case "roster": {
+				await running();
 				const roster = await call<FederationRoster>("roster");
 				if (flags.json) writeJson(roster);
 				else process.stdout.write(formatRoster(roster));
 				return;
 			}
 			case "announce": {
+				await running();
 				const result = await call<{
 					updates: Array<{ machineUuid: string; ok: boolean; error?: string }>;
 					pairingEndpoint: string;
@@ -327,11 +417,9 @@ export default class Federation extends Command {
 				return;
 			}
 			case "send": {
-				if (!args.target || !args.extra) {
-					throw new Error("Usage: omp federation send <peer> <body> [--to <pid|agent>]");
-				}
+				const peer = await machine();
 				const receipt = await call<AgentMessageReceipt>("send", {
-					peer: args.target,
+					peer: peer.machineUuid,
 					body: args.extra,
 					...(flags.to ? { to: flags.to } : {}),
 					...(flags.from ? { from: flags.from } : {}),
@@ -345,9 +433,7 @@ export default class Federation extends Command {
 				return;
 			}
 			case "read": {
-				if (!args.target) {
-					throw new Error("Usage: omp federation read <peer> [target] [--path <json/path>]");
-				}
+				const peer = await machine();
 				const target = args.extra ?? flags.to ?? "main";
 				const segments = flags.path
 					? flags.path
@@ -356,7 +442,7 @@ export default class Federation extends Command {
 							.filter(Boolean)
 					: undefined;
 				const result = await call<AgentReadResult>("read", {
-					peer: args.target,
+					peer: peer.machineUuid,
 					target,
 					...(segments?.length ? { segments } : {}),
 				});
@@ -365,12 +451,10 @@ export default class Federation extends Command {
 				return;
 			}
 			case "revive": {
-				if (!args.target) {
-					throw new Error("Usage: omp federation revive <peer> [target] [--reason <text>]");
-				}
+				const peer = await machine();
 				const target = args.extra ?? flags.to ?? "main";
 				const receipt = await call<AgentReviveReceipt>("revive", {
-					peer: args.target,
+					peer: peer.machineUuid,
 					target,
 					...(flags.from ? { from: flags.from } : {}),
 					...(flags.reason ? { reason: flags.reason } : {}),
