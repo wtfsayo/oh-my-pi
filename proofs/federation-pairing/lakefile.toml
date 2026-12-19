@@ -1,0 +1,9 @@
+name = "fed-pair"
+defaultTargets = ["FedPair"]
+
+[[lean_lib]]
+name = "FedPair"
+
+[[lean_exe]]
+name = "fed-pair-model"
+root = "FedPair.Main"
