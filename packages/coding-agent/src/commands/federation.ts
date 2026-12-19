@@ -340,6 +340,9 @@ export default class Federation extends Command {
 			if (status.state === "off") {
 				throw new CliUsageError(`Federation is off. Run ${PAIR_COMMAND} to connect another machine.`);
 			}
+			if (status.state === "starting") {
+				throw new CliUsageError(formatFederationState(status, { pairCommand: PAIR_COMMAND }).join(" "));
+			}
 			if (status.local) self = status.local.alias;
 			return status;
 		};

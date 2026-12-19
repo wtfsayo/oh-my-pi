@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import { type AddressInfo, connect as connectTcp, createServer, type Server } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { withFileLock } from "@oh-my-pi/pi-utils";
 import { AgentsRoomBridge } from "../src/daemon/modules/agents";
 import {
 	createFederationModule,
@@ -247,6 +248,47 @@ describe("federation daemon pairing session", () => {
 		const again = await daemonCall<FederationPairStatus>(a, "pair", { target: b.endpoint });
 		expect(again.phase).toBe("searching");
 		expect(again.pairingId).toBeUndefined();
+	});
+
+	it("answers status while a persisted start waits on the identity, then starts", async () => {
+		const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-federation-daemon-autostart-"));
+		directories.push(stateDir);
+		await fs.writeFile(
+			path.join(stateDir, "config.json"),
+			JSON.stringify({
+				enabled: true,
+				displayName: "gamma",
+				bindEndpoint: "127.0.0.1:0",
+				advertiseHost: "127.0.0.1",
+				identityFile: path.join(stateDir, "identity.json"),
+				mdns: false,
+				tailscale: false,
+			}),
+			{ mode: 0o600 },
+		);
+		const fed = createFederationModule({ bridge: new AgentsRoomBridge(), providersFactory: () => [] });
+		const node = { fed, ctx: makeModuleContext(stateDir) };
+		modules.push(node);
+		// Stand in for an OS vault prompt: the identity read waits on this lock.
+		const holding = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		await fs.mkdir(path.join(stateDir, "federation"), { recursive: true });
+		const held = withFileLock(path.join(stateDir, "federation", "identity"), async () => {
+			holding.resolve();
+			await release.promise;
+		});
+		await holding.promise;
+		try {
+			// init must return while the identity is unavailable: the daemon opens its socket only after it does.
+			await fed.init(node.ctx);
+			expect((await roster(node)).state).toBe("starting");
+		} finally {
+			release.resolve();
+			await held;
+		}
+		// A call that needs the service waits for the start instead of failing.
+		await daemonCall(node, "roster");
+		expect((await roster(node)).state).toBe("unpaired");
 	});
 
 	it("asks which machine to pair with when discovery finds several", async () => {

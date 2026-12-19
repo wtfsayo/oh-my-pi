@@ -117,8 +117,8 @@ export interface FederationMachineSummary {
 }
 
 export interface FederationStatusSnapshot {
-	/** `off`: not running; `unpaired`: running with no paired machine; `paired`: at least one. */
-	state: "off" | "unpaired" | "paired";
+	/** `off`: not running; `starting`: reading the identity; `unpaired`: running with no paired machine; `paired`: at least one. */
+	state: "off" | "starting" | "unpaired" | "paired";
 	running: boolean;
 	stateDir: string;
 	config: FederationDaemonConfig;
@@ -325,6 +325,9 @@ export class FederationDaemonModule implements DaemonModule {
 	#presencePushTimer: NodeJS.Timeout | undefined;
 	#lastDiscovered = new Map<string, DiscoveredPeer>();
 	#pairSession: PairSession | undefined;
+	/** The start `init` kicked off from a persisted `enabled` config, while it is still under way. */
+	#autoStart: Promise<void> | undefined;
+	#disposed = false;
 	#pairRevision = 0;
 	#pairPublished = "";
 	#pairWaiters = new Set<() => void>();
@@ -354,11 +357,16 @@ export class FederationDaemonModule implements DaemonModule {
 			};
 		}
 		if (this.#config.enabled) {
-			try {
-				await this.#startService(this.#config, false);
-			} catch (error) {
-				logger.warn("Federation auto-start failed", { error: errorMessage(error) });
-			}
+			// Not awaited: reading the identity can wait on an OS vault prompt, and the daemon
+			// opens its socket only after every module's init returns.
+			const starting = this.#startService(this.#config, false)
+				.catch(error => logger.warn("Federation auto-start failed", { error: errorMessage(error) }))
+				.then(async () => {
+					if (this.#autoStart === starting) this.#autoStart = undefined;
+					// The daemon was told to stop while the vault held the start up.
+					if (this.#disposed) await this.#stopService(false);
+				});
+			this.#autoStart = starting;
 		}
 	}
 
@@ -375,9 +383,10 @@ export class FederationDaemonModule implements DaemonModule {
 	): Promise<unknown> {
 		this.#context ??= context;
 		const input = expectParamsRecord(params);
+		if (method === "status") return this.#status();
+		// Every other call acts on the service, so it waits for a start already under way instead of racing it.
+		await this.#autoStart;
 		switch (method) {
-			case "status":
-				return this.#status();
 			case "start": {
 				const stunServers = Array.isArray(input.stunServers)
 					? input.stunServers.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
@@ -520,10 +529,11 @@ export class FederationDaemonModule implements DaemonModule {
 	}
 
 	keepsDaemonAlive(): boolean {
-		return this.#service?.started === true;
+		return this.#service?.started === true || this.#autoStart !== undefined;
 	}
 
 	async dispose(): Promise<void> {
+		this.#disposed = true;
 		await this.#stopService(false);
 		for (const wake of this.#pairWaiters) wake();
 	}
@@ -548,7 +558,7 @@ export class FederationDaemonModule implements DaemonModule {
 		const stateDir = this.#config.stateDir ?? this.#context?.stateDir ?? "";
 		if (!this.#service?.started) {
 			return {
-				state: "off",
+				state: this.#autoStart ? "starting" : "off",
 				running: false,
 				stateDir,
 				config: { ...this.#config },

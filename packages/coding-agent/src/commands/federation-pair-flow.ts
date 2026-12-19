@@ -194,6 +194,12 @@ function sessionsCell(machine: FederationMachineSummary): string {
 export function formatFederationState(snapshot: FederationStatusSnapshot, options: { pairCommand: string }): string[] {
 	const next = `Run ${options.pairCommand} to connect another machine.`;
 	if (snapshot.state === "off") return ["Federation is off.", next];
+	if (snapshot.state === "starting") {
+		return [
+			"Federation is starting.",
+			"If this stays, look for a system prompt asking to read omp's saved identity (the Keychain on macOS) and allow it.",
+		];
+	}
 	const name = snapshot.local?.displayName ?? "this machine";
 	if (snapshot.machines.length === 0) return [`Federation on as ${name}. No machines paired.`, next];
 	const rows = snapshot.machines.map(machine => [
