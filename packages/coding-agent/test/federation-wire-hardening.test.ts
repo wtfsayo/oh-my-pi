@@ -474,7 +474,7 @@ describe("federation wire hardening", () => {
 					channel.write({
 						kind: "pair_start",
 						pairingId: randomBase64Url(16),
-						initiatorNonce: randomBase64Url(16),
+						initiatorCommitment: randomBase64Url(32),
 						initiator: { ...a.service.identity, displayName },
 					});
 					expect(parsePairMessage(await channel.read())).toEqual({

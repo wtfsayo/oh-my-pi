@@ -21,7 +21,15 @@ import {
 } from "../../irc/federation/discovery";
 import { loadOrCreateIdentity } from "../../irc/federation/identity";
 import { ensurePrivateDirectory, readJsonFile, writeJsonAtomic } from "../../irc/federation/persistence";
-import { formatEndpoint, isWildcardHost, parseEndpoint, type PresenceAgent } from "../../irc/federation/protocol";
+import {
+	formatEndpoint,
+	isWildcardHost,
+	machineAliasSlug,
+	PAIR_ERROR,
+	PairingError,
+	parseEndpoint,
+	type PresenceAgent,
+} from "../../irc/federation/protocol";
 import { FederationRelayClient } from "../../irc/federation/relay";
 import {
 	FederationService,
@@ -31,8 +39,9 @@ import {
 	type IncomingAgentMessage,
 	type IncomingAgentRead,
 	type IncomingAgentRevive,
+	type PendingPairing,
 } from "../../irc/federation/service";
-import type { PeerAcl } from "../../irc/federation/store";
+import type { PairAccess, PeerAcl } from "../../irc/federation/store";
 import type { IrcDeliveryReceipt } from "../../irc/irc-types";
 import type {
 	MeshPeer,
@@ -58,6 +67,11 @@ export const FEDERATION_MODULE_VERSION = 1;
 
 const CONFIG_FILE = "config.json";
 const PRESENCE_PUSH_DEBOUNCE_MS = 250;
+const PAIR_SEARCH_INTERVAL_MS = 2_000;
+const PAIR_MAX_INITIAL_DELAY_MS = 1_500;
+const PAIR_DISCOVER_TIMEOUT_MS = 1_500;
+const PAIR_STATUS_MAX_WAIT_MS = 25_000;
+const NO_ACCESS: PairAccess = { message: false, revive: false };
 const POLICY: UnitPolicy = { hold: "persist", idleMs: 0, onIdle: "stop", restart: "no", survive: "none" };
 
 export interface FederationDaemonConfig {
@@ -88,14 +102,107 @@ export interface FederationStartParams {
 	persist?: boolean;
 }
 
+/** One paired machine as a front end summarizes it. */
+export interface FederationMachineSummary {
+	machineUuid: string;
+	alias: string;
+	displayName: string;
+	online: boolean;
+	/** This machine lets that one message its agents. */
+	messaging: boolean;
+	/** This machine lets that one wake its parked agents. */
+	revive: boolean;
+	/** Live sessions that machine advertises; 0 while offline. */
+	sessions: number;
+}
+
 export interface FederationStatusSnapshot {
+	/** `off`: not running; `unpaired`: running with no paired machine; `paired`: at least one. */
+	state: "off" | "unpaired" | "paired";
 	running: boolean;
 	stateDir: string;
 	config: FederationDaemonConfig;
 	relayConnected?: boolean;
 	local?: FederationRoster["local"];
 	peers: FederationRoster["peers"];
+	machines: FederationMachineSummary[];
 	pendingCount: number;
+}
+
+export type FederationPairPhase = "searching" | "choose" | "code" | "waiting" | "paired" | "failed";
+
+export interface FederationPairCandidate {
+	/** host:port or relay:<machineUuid> */
+	endpoint: string;
+	displayName: string;
+	machineUuid?: string;
+	/** mdns | tailscale | relay | manual */
+	source: string;
+}
+
+export interface FederationPairStatus {
+	phase: FederationPairPhase;
+	/** Increases whenever any other field changes. */
+	revision: number;
+	/** When the window or the pending record expires. */
+	expiresAt?: number;
+	/** phase "choose": unpaired machines to pick from. */
+	candidates?: FederationPairCandidate[];
+	/** phases code, waiting, paired. */
+	peer?: { displayName: string; machineUuid: string; alias: string; endpoint: string };
+	pairingId?: string;
+	/** Six digits; phases code and waiting. */
+	code?: string;
+	/** What this machine granted; phases waiting and paired. */
+	access?: { message: boolean; revive: boolean };
+	/** phase "failed". */
+	reason?: "rejected_here" | "rejected_there" | "expired" | "cancelled" | "error";
+	/** One operator-readable line; phase "failed". */
+	error?: string;
+	/** One operator-readable next step, e.g. "Run `omp federation pair` on studio." */
+	hint?: string;
+}
+
+type FederationPairView = Omit<FederationPairStatus, "revision">;
+
+/** The daemon's one pairing attempt, driven by `pair*` calls and a background search. */
+interface PairSession {
+	view: FederationPairView;
+	/** What `pair` was given: an endpoint, a discovered name or UUID, or `relay:<uuid>`. */
+	target?: string;
+	/** The endpoint to request pairing from, once known. */
+	endpoint?: string;
+	/** How hints name the machine at `endpoint`. */
+	endpointName?: string;
+	windowExpiresAt: number;
+	/** No outbound request before this, so two machines started together rarely both initiate. */
+	notBefore: number;
+	access?: PairAccess;
+	timer?: NodeJS.Timeout;
+	ticking: boolean;
+}
+
+function isTerminalPairPhase(phase: FederationPairPhase): boolean {
+	return phase === "paired" || phase === "failed";
+}
+
+/** A target `requestPair` dials as given: host:port or relay:<machineUuid>. */
+function isDirectPairTarget(target: string): boolean {
+	if (/^relay:[A-Za-z0-9_-]{16,64}$/.test(target)) return true;
+	try {
+		parseEndpoint(target);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function parsePairAccess(value: unknown): PairAccess {
+	if (value === undefined) return NO_ACCESS;
+	if (!isRecord(value) || typeof value.message !== "boolean" || typeof value.revive !== "boolean") {
+		throw new Error("access must be { message: boolean, revive: boolean }");
+	}
+	return { message: value.message, revive: value.revive };
 }
 
 function detectLocalLanIpv4(): string | undefined {
@@ -187,6 +294,15 @@ function expectNonEmptyString(value: unknown, field: string): string {
 export interface FederationModuleOptions {
 	bridge?: AgentsRoomBridge;
 	providersFactory?: (config: FederationDaemonConfig) => DiscoveryProvider[];
+	/** Pairing session pacing. */
+	pairing?: {
+		/** Background search interval. Default 2s. */
+		searchIntervalMs?: number;
+		/** Wait before the first outbound request. Default a random 0 to 1.5s. */
+		initialDelayMs?: () => number;
+		/** Discovery time per search round. Default 1.5s. */
+		discoverTimeoutMs?: number;
+	};
 }
 
 export class FederationDaemonModule implements DaemonModule {
@@ -194,6 +310,9 @@ export class FederationDaemonModule implements DaemonModule {
 	readonly version = FEDERATION_MODULE_VERSION;
 	readonly #bridge: AgentsRoomBridge;
 	readonly #providersFactory?: (config: FederationDaemonConfig) => DiscoveryProvider[];
+	readonly #pairSearchIntervalMs: number;
+	readonly #pairInitialDelayMs: () => number;
+	readonly #pairDiscoverTimeoutMs: number;
 	#context: ModuleContext | undefined;
 	#config: FederationDaemonConfig = { enabled: false, mdns: true, tailscale: true };
 	#service: FederationService | undefined;
@@ -203,10 +322,18 @@ export class FederationDaemonModule implements DaemonModule {
 	#unsubscribeLocalRoster: (() => void) | undefined;
 	#presencePushTimer: NodeJS.Timeout | undefined;
 	#lastDiscovered = new Map<string, DiscoveredPeer>();
+	#pairSession: PairSession | undefined;
+	#pairRevision = 0;
+	#pairPublished = "";
+	#pairWaiters = new Set<() => void>();
 
 	constructor(options: FederationModuleOptions = {}) {
 		this.#bridge = options.bridge ?? defaultAgentsBridge;
 		this.#providersFactory = options.providersFactory;
+		this.#pairSearchIntervalMs = options.pairing?.searchIntervalMs ?? PAIR_SEARCH_INTERVAL_MS;
+		this.#pairInitialDelayMs =
+			options.pairing?.initialDelayMs ?? (() => Math.floor(Math.random() * (PAIR_MAX_INITIAL_DELAY_MS + 1)));
+		this.#pairDiscoverTimeoutMs = options.pairing?.discoverTimeoutMs ?? PAIR_DISCOVER_TIMEOUT_MS;
 	}
 
 	policy(): UnitPolicy {
@@ -297,46 +424,27 @@ export class FederationDaemonModule implements DaemonModule {
 				const includeOfflineServices = input.includeOfflineServices === true;
 				const discovery = this.#discovery ?? this.#buildDiscovery(this.#config);
 				const peers = await discovery.discover({ timeoutMs, ports, includeOfflineServices });
-				this.#lastDiscovered.clear();
-				for (const peer of peers) {
-					this.#lastDiscovered.set(peer.pairingEndpoint, peer);
-					this.#lastDiscovered.set(peer.displayName.toLowerCase(), peer);
-					if (peer.machineUuid) this.#lastDiscovered.set(peer.machineUuid, peer);
-				}
+				this.#rememberDiscovered(peers);
 				return { peers };
 			}
-			case "window": {
-				const service = this.#requireService();
-				const durationMs = typeof input.durationMs === "number" ? input.durationMs : undefined;
-				return service.openPairingWindow(durationMs);
-			}
-			case "pending": {
-				const service = this.#requireService();
-				return { pending: service.listPending() };
-			}
 			case "pair": {
-				const service = this.#requireService();
-				const target = expectNonEmptyString(input.target ?? input.endpoint, "target");
-				const endpoint = this.#resolvePairTarget(target);
-				return service.requestPair(endpoint);
+				const target = typeof input.target === "string" && input.target.trim() ? input.target.trim() : undefined;
+				return this.#pair(target);
 			}
-			case "approve": {
-				const service = this.#requireService();
+			case "pair_status": {
+				const afterRevision = typeof input.afterRevision === "number" ? input.afterRevision : undefined;
+				const waitMs = typeof input.waitMs === "number" ? input.waitMs : 0;
+				return this.#pairStatusAfter(afterRevision, waitMs);
+			}
+			case "pair_choose":
+				return this.#pairChoose(expectNonEmptyString(input.endpoint, "endpoint"));
+			case "pair_answer": {
 				const pairingId = expectNonEmptyString(input.pairingId, "pairingId");
-				const fingerprint = expectNonEmptyString(input.fingerprint, "fingerprint");
-				return service.approve(pairingId, fingerprint);
+				if (typeof input.accept !== "boolean") throw new Error("Missing required boolean field: accept");
+				return this.#pairAnswer(pairingId, input.accept, parsePairAccess(input.access));
 			}
-			case "confirm": {
-				const service = this.#requireService();
-				const pairingId = expectNonEmptyString(input.pairingId, "pairingId");
-				const active = await service.confirmPair(pairingId);
-				return {
-					machineUuid: active.machineUuid,
-					displayName: active.identity.displayName,
-					endpoint: active.identity.listenEndpoint,
-					acl: active.acl,
-				};
-			}
+			case "pair_cancel":
+				return this.#pairCancel();
 			case "acl": {
 				const service = this.#requireService();
 				const selector = expectNonEmptyString(input.peer ?? input.machineUuid, "peer");
@@ -415,6 +523,7 @@ export class FederationDaemonModule implements DaemonModule {
 
 	async dispose(): Promise<void> {
 		await this.#stopService(false);
+		for (const wake of this.#pairWaiters) wake();
 	}
 
 	#requireService(): FederationService {
@@ -424,19 +533,12 @@ export class FederationDaemonModule implements DaemonModule {
 		return this.#service;
 	}
 
-	#resolvePairTarget(target: string): string {
-		if (/^relay:[A-Za-z0-9_-]{16,64}$/.test(target.trim())) {
-			return target.trim();
-		}
-		try {
-			parseEndpoint(target);
-			return target;
-		} catch {
-			const cached = this.#lastDiscovered.get(target) ?? this.#lastDiscovered.get(target.toLowerCase());
-			if (cached) return cached.pairingEndpoint;
-			throw new Error(
-				`Invalid pairing endpoint ${JSON.stringify(target)}; pass host:port, relay:<machineUuid>, or run \`omp federation discover\` first.`,
-			);
+	#rememberDiscovered(peers: readonly DiscoveredPeer[]): void {
+		this.#lastDiscovered.clear();
+		for (const peer of peers) {
+			this.#lastDiscovered.set(peer.pairingEndpoint, peer);
+			this.#lastDiscovered.set(peer.displayName.toLowerCase(), peer);
+			if (peer.machineUuid) this.#lastDiscovered.set(peer.machineUuid, peer);
 		}
 	}
 
@@ -444,24 +546,397 @@ export class FederationDaemonModule implements DaemonModule {
 		const stateDir = this.#config.stateDir ?? this.#context?.stateDir ?? "";
 		if (!this.#service?.started) {
 			return {
+				state: "off",
 				running: false,
 				stateDir,
 				config: { ...this.#config },
 				relayConnected: false,
 				peers: [],
+				machines: [],
 				pendingCount: 0,
 			};
 		}
 		const roster = this.#service.getRoster();
 		return {
+			state: roster.peers.length > 0 ? "paired" : "unpaired",
 			running: true,
 			stateDir,
 			config: { ...this.#config },
 			relayConnected: this.#relayClient?.connected ?? false,
 			local: roster.local,
 			peers: roster.peers,
+			machines: roster.peers.map(peer => ({
+				machineUuid: peer.machineUuid,
+				alias: peer.alias,
+				displayName: peer.displayName,
+				online: peer.online,
+				messaging: peer.acl.message,
+				revive: peer.acl.revive,
+				sessions: peer.agents.filter(agent => agent.agentId === MAIN_AGENT_ID).length,
+			})),
 			pendingCount: this.#service.listPending().length,
 		};
+	}
+
+	// Pairing session: `pair` opens the window and starts a background search;
+	// `pair_answer` records the operator's answers; `pair_status` reports progress.
+
+	async #pair(target: string | undefined): Promise<FederationPairStatus> {
+		if (!this.#service?.started) await this.#startService({ ...this.#config, enabled: true }, true);
+		const live = this.#pairSession;
+		if (live && !isTerminalPairPhase(live.view.phase)) return this.#pairStatus();
+		const service = this.#requireService();
+		const { expiresAt } = service.openPairingWindow();
+		const session: PairSession = {
+			view: {
+				phase: "searching",
+				expiresAt,
+				hint: target ? `Looking for ${target}.` : "Looking for another machine.",
+			},
+			target,
+			windowExpiresAt: expiresAt,
+			notBefore: Date.now() + this.#pairInitialDelayMs(),
+			ticking: false,
+		};
+		if (target && isDirectPairTarget(target)) {
+			session.endpoint = target;
+			session.endpointName = target;
+		}
+		this.#pairSession = session;
+		this.#publishPair();
+		session.timer = setInterval(() => void this.#pairTick(session), this.#pairSearchIntervalMs);
+		session.timer.unref();
+		void this.#pairTick(session);
+		return this.#pairStatus();
+	}
+
+	#pairStatus(): FederationPairStatus {
+		const view: FederationPairView = this.#pairSession?.view ?? {
+			phase: "failed",
+			reason: "cancelled",
+			error: "No pairing in progress.",
+			hint: "Run `omp federation pair`.",
+		};
+		return { ...view, revision: this.#pairRevision };
+	}
+
+	/** Bump the revision and wake waiting `pair_status` calls when the visible status changed. */
+	#publishPair(): void {
+		const view = this.#pairSession?.view;
+		const serialized = JSON.stringify(view ?? null);
+		if (serialized === this.#pairPublished) return;
+		this.#pairPublished = serialized;
+		this.#pairRevision++;
+		for (const wake of this.#pairWaiters) wake();
+	}
+
+	#setPairView(session: PairSession, view: FederationPairView): void {
+		if (this.#pairSession !== session) return;
+		session.view = view;
+		this.#publishPair();
+	}
+
+	async #pairStatusAfter(afterRevision: number | undefined, waitMs: number): Promise<FederationPairStatus> {
+		const budget = Math.max(0, Math.min(waitMs, PAIR_STATUS_MAX_WAIT_MS));
+		if (afterRevision === undefined || budget === 0 || this.#pairRevision > afterRevision) return this.#pairStatus();
+		const changed = Promise.withResolvers<void>();
+		const wake = (): void => changed.resolve();
+		this.#pairWaiters.add(wake);
+		const timer = setTimeout(wake, budget);
+		try {
+			await changed.promise;
+		} finally {
+			clearTimeout(timer);
+			this.#pairWaiters.delete(wake);
+		}
+		return this.#pairStatus();
+	}
+
+	/** End the session: stop searching and close the pairing window. */
+	#endPair(session: PairSession, view: FederationPairView): void {
+		if (this.#pairSession !== session) return;
+		clearInterval(session.timer);
+		session.timer = undefined;
+		if (this.#service?.started) this.#service.closePairingWindow();
+		this.#setPairView(session, view);
+	}
+
+	async #pairTick(session: PairSession): Promise<void> {
+		if (session.ticking || this.#pairSession !== session || isTerminalPairPhase(session.view.phase)) return;
+		session.ticking = true;
+		try {
+			await this.#advancePair(session);
+		} catch (error) {
+			this.#endPair(session, { phase: "failed", reason: "error", error: errorMessage(error) });
+		} finally {
+			session.ticking = false;
+		}
+	}
+
+	async #advancePair(session: PairSession): Promise<void> {
+		const service = this.#service;
+		if (!service?.started) {
+			this.#endPair(session, {
+				phase: "failed",
+				reason: "error",
+				error: "Federation stopped on this machine.",
+				hint: "Run `omp federation pair` again.",
+			});
+			return;
+		}
+		if (session.view.pairingId) {
+			this.#followPairing(session, service, session.view.pairingId);
+			return;
+		}
+		const [newest] = service.listPending().sort((left, right) => right.createdAt - left.createdAt);
+		if (newest) {
+			this.#showPending(session, newest);
+			return;
+		}
+		if (Date.now() >= session.windowExpiresAt) {
+			this.#endPair(session, {
+				phase: "failed",
+				reason: "expired",
+				error: "No machine answered before the pairing window closed.",
+				hint: "Run `omp federation pair` on both machines again.",
+			});
+			return;
+		}
+		if (!session.endpoint && !(await this.#pickEndpoint(session, service))) return;
+		if (Date.now() < session.notBefore || !session.endpoint) return;
+		// An inbound request may have landed during discovery; answering it beats starting a second pairing.
+		if (service.listPending().length > 0) return;
+		const name = session.endpointName ?? session.endpoint;
+		try {
+			const pending = await service.requestPair(session.endpoint);
+			if (this.#pairSession !== session || isTerminalPairPhase(session.view.phase)) return;
+			this.#showPending(session, pending);
+		} catch (error) {
+			if (this.#pairSession !== session || isTerminalPairPhase(session.view.phase)) return;
+			if (error instanceof PairingError && error.code === PAIR_ERROR.closed) {
+				this.#setPairView(session, {
+					phase: "searching",
+					expiresAt: session.windowExpiresAt,
+					hint: `Run \`omp federation pair\` on ${name}.`,
+				});
+				return;
+			}
+			if (error instanceof PairingError) {
+				this.#endPair(session, { phase: "failed", reason: "error", error: errorMessage(error) });
+				return;
+			}
+			this.#setPairView(session, {
+				phase: "searching",
+				expiresAt: session.windowExpiresAt,
+				hint: `Could not reach ${name} (${errorMessage(error)}); still trying.`,
+			});
+		}
+	}
+
+	/** Settle which machine to request; false while still searching or waiting for a choice. */
+	async #pickEndpoint(session: PairSession, service: FederationService): Promise<boolean> {
+		const candidates = await this.#pairCandidates(service);
+		if (this.#pairSession !== session || isTerminalPairPhase(session.view.phase)) return false;
+		if (session.target) {
+			const lower = session.target.toLowerCase();
+			const match = candidates.find(
+				candidate =>
+					candidate.endpoint === session.target ||
+					candidate.machineUuid === session.target ||
+					candidate.displayName.toLowerCase() === lower,
+			);
+			if (!match) {
+				this.#setPairView(session, {
+					phase: "searching",
+					expiresAt: session.windowExpiresAt,
+					hint: `Looking for ${session.target}. Run \`omp federation pair\` on it.`,
+				});
+				return false;
+			}
+			session.endpoint = match.endpoint;
+			session.endpointName = match.displayName;
+			return true;
+		}
+		if (candidates.length === 1) {
+			session.endpoint = candidates[0].endpoint;
+			session.endpointName = candidates[0].displayName;
+			return true;
+		}
+		if (candidates.length > 1) {
+			this.#setPairView(session, {
+				phase: "choose",
+				expiresAt: session.windowExpiresAt,
+				candidates,
+				hint: "Pick the machine to pair with.",
+			});
+			return false;
+		}
+		this.#setPairView(session, {
+			phase: "searching",
+			expiresAt: session.windowExpiresAt,
+			hint: "Run `omp federation pair` on the other machine.",
+		});
+		return false;
+	}
+
+	async #pairCandidates(service: FederationService): Promise<FederationPairCandidate[]> {
+		const discovery = this.#discovery;
+		if (!discovery) return [];
+		const peers = await discovery.discover({ timeoutMs: this.#pairDiscoverTimeoutMs });
+		this.#rememberDiscovered(peers);
+		const self = service.identity.machineUuid;
+		return peers
+			.filter(peer => !peer.paired && peer.machineUuid !== self && peer.pairingEndpoint !== service.pairingEndpoint)
+			.map(peer => ({
+				endpoint: peer.source === "relay" && peer.machineUuid ? `relay:${peer.machineUuid}` : peer.pairingEndpoint,
+				displayName: peer.displayName,
+				...(peer.machineUuid ? { machineUuid: peer.machineUuid } : {}),
+				source: peer.source,
+			}));
+	}
+
+	#showPending(session: PairSession, pending: PendingPairing): void {
+		const waiting = pending.accepted;
+		this.#setPairView(session, {
+			phase: waiting ? "waiting" : "code",
+			expiresAt: pending.expiresAt,
+			peer: {
+				displayName: pending.peer.displayName,
+				machineUuid: pending.peer.machineUuid,
+				alias: machineAliasSlug(pending.peer.displayName, pending.peer.machineUuid),
+				endpoint: pending.peer.listenEndpoint,
+			},
+			pairingId: pending.pairingId,
+			code: pending.code,
+			...(waiting ? { access: session.access ?? NO_ACCESS } : {}),
+			hint: waiting
+				? `Waiting for ${pending.peer.displayName} to answer.`
+				: `Check that ${pending.peer.displayName} shows the same code, then answer.`,
+		});
+	}
+
+	#followPairing(session: PairSession, service: FederationService, pairingId: string): void {
+		const outcome = service.pairingOutcome(pairingId);
+		const peerName = session.view.peer?.displayName ?? "The other machine";
+		switch (outcome.state) {
+			case "pending": {
+				const pending = service.listPending().find(item => item.pairingId === pairingId);
+				if (pending) this.#showPending(session, pending);
+				return;
+			}
+			case "active": {
+				const peer = service.getRoster().peers.find(item => item.machineUuid === outcome.machineUuid);
+				this.#endPair(session, {
+					phase: "paired",
+					...(peer
+						? {
+								peer: {
+									displayName: peer.displayName,
+									machineUuid: peer.machineUuid,
+									alias: peer.alias,
+									endpoint: peer.endpoint,
+								},
+								access: { message: peer.acl.message, revive: peer.acl.revive },
+							}
+						: {}),
+				});
+				return;
+			}
+			case "rejected":
+				this.#endPair(
+					session,
+					outcome.by === "local"
+						? { phase: "failed", reason: "rejected_here", error: `You declined the pairing with ${peerName}.` }
+						: { phase: "failed", reason: "rejected_there", error: `${peerName} declined the pairing.` },
+				);
+				return;
+			case "expired":
+				this.#endPair(session, {
+					phase: "failed",
+					reason: "expired",
+					error: "The pairing timed out before both machines answered.",
+					hint: "Run `omp federation pair` on both machines again.",
+				});
+				return;
+			case "superseded": {
+				// Both machines initiated at once; follow the pairing both of them kept.
+				session.access = undefined;
+				const kept = service.listPending().find(item => item.pairingId === outcome.by);
+				if (kept) {
+					this.#showPending(session, kept);
+					return;
+				}
+				this.#setPairView(session, {
+					phase: "searching",
+					expiresAt: session.windowExpiresAt,
+					hint: `Waiting for ${peerName}.`,
+				});
+				return;
+			}
+			case "failed":
+				this.#endPair(session, { phase: "failed", reason: "error", error: outcome.error });
+				return;
+		}
+	}
+
+	#pairChoose(endpoint: string): FederationPairStatus {
+		const session = this.#pairSession;
+		if (!session || session.view.phase !== "choose") throw new Error("No machine choice is pending.");
+		const candidate = session.view.candidates?.find(item => item.endpoint === endpoint);
+		if (!candidate) throw new Error(`Unknown candidate ${JSON.stringify(endpoint)}.`);
+		session.endpoint = candidate.endpoint;
+		session.endpointName = candidate.displayName;
+		this.#setPairView(session, {
+			phase: "searching",
+			expiresAt: session.windowExpiresAt,
+			hint: `Contacting ${candidate.displayName}.`,
+		});
+		void this.#pairTick(session);
+		return this.#pairStatus();
+	}
+
+	async #pairAnswer(pairingId: string, accept: boolean, access: PairAccess): Promise<FederationPairStatus> {
+		const session = this.#pairSession;
+		if (!session || isTerminalPairPhase(session.view.phase)) {
+			throw new Error("No pairing in progress. Run `omp federation pair`.");
+		}
+		if (session.view.pairingId !== pairingId) throw new Error("That pairing is no longer the one being shown.");
+		const service = this.#requireService();
+		if (!accept) {
+			const peerName = session.view.peer?.displayName ?? "the other machine";
+			try {
+				await service.rejectPair(pairingId);
+			} catch (error) {
+				logger.debug("Federation pairing was already gone when declined", { error: errorMessage(error) });
+			}
+			this.#endPair(session, {
+				phase: "failed",
+				reason: "rejected_here",
+				error: `You declined the pairing with ${peerName}.`,
+			});
+			return this.#pairStatus();
+		}
+		await service.acceptPair(pairingId, access);
+		session.access = access;
+		this.#followPairing(session, service, pairingId);
+		return this.#pairStatus();
+	}
+
+	async #pairCancel(): Promise<FederationPairStatus> {
+		const session = this.#pairSession;
+		const service = this.#service?.started ? this.#service : undefined;
+		service?.closePairingWindow();
+		if (!session || isTerminalPairPhase(session.view.phase)) return this.#pairStatus();
+		const pairingId = session.view.pairingId;
+		if (pairingId && service) {
+			try {
+				await service.rejectPair(pairingId);
+			} catch (error) {
+				logger.debug("Federation pairing was already gone when cancelled", { error: errorMessage(error) });
+			}
+		}
+		this.#endPair(session, { phase: "failed", reason: "cancelled", error: "Pairing cancelled." });
+		return this.#pairStatus();
 	}
 
 	#buildDiscovery(config: FederationDaemonConfig, service?: FederationService): DiscoveryManager {
@@ -598,6 +1073,15 @@ export class FederationDaemonModule implements DaemonModule {
 	}
 
 	async #stopService(persist: boolean): Promise<void> {
+		const session = this.#pairSession;
+		if (session && !isTerminalPairPhase(session.view.phase)) {
+			this.#endPair(session, {
+				phase: "failed",
+				reason: "error",
+				error: "Federation stopped on this machine.",
+				hint: "Run `omp federation pair` again.",
+			});
+		}
 		if (this.#presencePushTimer) clearTimeout(this.#presencePushTimer);
 		this.#presencePushTimer = undefined;
 		this.#unsubscribeRoster?.();

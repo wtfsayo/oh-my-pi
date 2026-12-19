@@ -7,6 +7,7 @@ import { loadOrCreateIdentity, signEnvelope } from "../src/irc/federation/identi
 import {
 	derivedFederationEndpoint,
 	DOMAINS,
+	PAIR_ERROR,
 	parsePairMessage,
 	PRESENCE_TTL_MS,
 	type Presence,
@@ -20,23 +21,44 @@ import { IrcBus } from "../src/irc/bus";
 import type { IrcMessage } from "../src/irc/irc-types";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import { WAKE_BUDGET } from "../src/irc/wake-budget";
-import { makeNode, pairNodes, stopTrackedNodes, trackNode, waitFor } from "./helpers/federation-test-helpers";
+import {
+	makeNode,
+	NO_ACCESS,
+	pairNodes,
+	stopTrackedNodes,
+	trackNode,
+	waitFor,
+	waitForOutcome,
+} from "./helpers/federation-test-helpers";
 
 afterEach(stopTrackedNodes);
 
 describe("federation service", () => {
-	it("pairs with explicit approval and exchanges signed presence", async () => {
-		const a = await makeNode("a");
+	it("waits for the responder's answer after the initiator accepts, then pairs and exchanges signed presence", async () => {
+		const a = await makeNode("a", { extraServiceOptions: { timeouts: { confirmRetryMs: 50 } } });
 		const b = await makeNode("b");
 		b.service.openPairingWindow();
 		const pending = await a.service.requestPair(b.service.pairingEndpoint);
 		const responderPending = b.service.listPending().find(item => item.pairingId === pending.pairingId);
-		expect(responderPending?.fingerprint).toBe(pending.fingerprint);
-		await a.service.approve(pending.pairingId, pending.fingerprint);
-		await expect(a.service.confirmPair(pending.pairingId)).rejects.toThrow("approval_required");
-		await b.service.approve(pending.pairingId, pending.fingerprint);
-		const active = await a.service.confirmPair(pending.pairingId);
-		expect(active.machineUuid).toBe(b.identity.machineUuid);
+		expect(pending.code).toMatch(/^\d{6}$/);
+		expect(responderPending?.code).toBe(pending.code);
+		expect(responderPending?.role).toBe("responder");
+		await a.service.acceptPair(pending.pairingId, NO_ACCESS);
+		// The confirm loop retries over real sockets on the wall clock, so fake timers cannot drive it; this spans
+		// several 50ms attempts that each meet `approval_required` while the responder's operator has not answered.
+		await Bun.sleep(300);
+		expect(a.service.pairingOutcome(pending.pairingId)).toEqual({ state: "pending" });
+		expect(a.service.listPending()[0]?.accepted).toBeTrue();
+		expect(a.service.getRoster().peers).toEqual([]);
+		expect(b.service.getRoster().peers).toEqual([]);
+		await b.service.acceptPair(pending.pairingId, NO_ACCESS);
+		expect(await waitForOutcome(a.service, pending.pairingId, "active")).toEqual({
+			state: "active",
+			machineUuid: b.identity.machineUuid,
+		});
+		await waitForOutcome(b.service, pending.pairingId, "active");
+		expect(a.service.listPending()).toEqual([]);
+		expect(b.service.listPending()).toEqual([]);
 		await waitFor(
 			() => a.service.getRoster().peers[0]?.online === true && b.service.getRoster().peers[0]?.online === true,
 			"mutual presence",
@@ -46,15 +68,18 @@ describe("federation service", () => {
 		expect(a.service.getRoster().peers[0]?.acl).toEqual({ presence: true, message: false, revive: false });
 	});
 
-	it("rejects a wrong approval fingerprint and a closed pairing window", async () => {
+	it("refuses a closed pairing window with the stable pairing_closed code", async () => {
 		const a = await makeNode("a");
 		const b = await makeNode("b");
-		await expect(a.service.requestPair(b.service.pairingEndpoint)).rejects.toThrow("pairing_rejected");
+		const refused = await a.service.requestPair(b.service.pairingEndpoint).catch((error: unknown) => error);
+		expect(refused).toMatchObject({ code: PAIR_ERROR.closed });
 		b.service.openPairingWindow();
-		const pending = await a.service.requestPair(b.service.pairingEndpoint);
-		const wrong = `${pending.fingerprint.slice(0, -1)}${pending.fingerprint.endsWith("A") ? "B" : "A"}`;
-		await expect(a.service.approve(pending.pairingId, wrong)).rejects.toThrow("Fingerprint does not match");
-		expect(a.service.listPending()[0]?.approved).toBeFalse();
+		b.service.closePairingWindow();
+		await expect(a.service.requestPair(b.service.pairingEndpoint)).rejects.toMatchObject({
+			code: PAIR_ERROR.closed,
+		});
+		expect(a.service.listPending()).toEqual([]);
+		expect(b.service.listPending()).toEqual([]);
 	});
 
 	it("persists active peers and accepts a fresh bootstrap epoch after restart", async () => {
@@ -228,11 +253,7 @@ describe("federation service", () => {
 	it("rejects presence when the peer does not advertise the presence capability", async () => {
 		const a = await makeNode("a");
 		const b = await makeNode("b", "b-agent", undefined, ["message"]);
-		b.service.openPairingWindow();
-		const pending = await a.service.requestPair(b.service.pairingEndpoint);
-		await a.service.approve(pending.pairingId, pending.fingerprint);
-		await b.service.approve(pending.pairingId, pending.fingerprint);
-		await a.service.confirmPair(pending.pairingId);
+		await pairNodes(a, b, { waitForPresence: false });
 		await a.service.broadcastPresence();
 		await b.service.broadcastPresence();
 		await Bun.sleep(300);
@@ -259,18 +280,26 @@ describe("federation service", () => {
 		expect(rejected.destroyed).toBeTrue();
 		for (const socket of held) socket.destroy();
 		await waitFor(() => held.every(socket => socket.destroyed), "held sockets close");
-		// The count was released: a real TLS handshake succeeds again.
-		const socket = connectTls({
-			host: endpoint.host,
-			port: endpoint.port,
-			key: a.identity.transportPrivateKeyPem,
-			cert: a.identity.transportCertificate,
-			rejectUnauthorized: false,
-		});
-		const connected = Promise.withResolvers<void>();
-		socket.once("secureConnect", connected.resolve);
-		socket.once("error", connected.reject);
-		await connected.promise;
-		socket.destroy();
+		// The count was released: a real TLS handshake succeeds again. The server sees each client
+		// destroy as its own `close` event a moment later, so the first attempt may still meet the bound.
+		const deadline = Date.now() + 3_000;
+		for (;;) {
+			const socket = connectTls({
+				host: endpoint.host,
+				port: endpoint.port,
+				key: a.identity.transportPrivateKeyPem,
+				cert: a.identity.transportCertificate,
+				rejectUnauthorized: false,
+			});
+			const connected = Promise.withResolvers<boolean>();
+			socket.once("secureConnect", () => connected.resolve(true));
+			socket.once("error", () => connected.resolve(false));
+			socket.once("close", () => connected.resolve(false));
+			const succeeded = await connected.promise;
+			socket.destroy();
+			if (succeeded) break;
+			if (Date.now() >= deadline) throw new Error("The TLS handshake count was never released");
+			await Bun.sleep(25);
+		}
 	});
 });

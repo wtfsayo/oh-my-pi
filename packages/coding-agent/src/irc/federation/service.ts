@@ -21,7 +21,6 @@ import {
 } from "./identity";
 import {
 	assertAdvertisableEndpoint,
-	canonicalJson,
 	derivedFederationEndpoint,
 	DOMAINS,
 	ENDPOINT_UPDATE_TTL_MS,
@@ -35,7 +34,12 @@ import {
 	MAX_READ_CHUNK_BYTES,
 	MAX_REMOTE_READ_BYTES,
 	MESSAGE_TTL_MS,
+	PAIR_ERROR,
+	PAIRING_VERSION_MESSAGE,
 	PAIRING_WINDOW_MS,
+	pairingCode,
+	PairingError,
+	pairNonceCommitment,
 	parseEndpoint,
 	parsePairMessage,
 	PRESENCE_HEARTBEAT_MS,
@@ -56,11 +60,15 @@ import {
 	type EndpointUpdate,
 	type EndpointUpdateAck,
 	type MessageOutcome,
+	type PairCancel,
 	type PairCommit,
 	type PairConfirm,
+	type PairError,
 	type PairIdentity,
 	type PairMessage,
 	type PairResponse,
+	type PairReveal,
+	type PairRevealAck,
 	type PairStart,
 	type PairTranscript,
 	type PairTransportChallenge,
@@ -70,7 +78,15 @@ import {
 	type ReviveOutcome,
 } from "./protocol";
 import type { FederationRelayClient, RelayTransportMode, RelayTunnelKind } from "./relay";
-import { assertNoActiveKeyConflict, PeerStore, type ActivePeer, type PendingPeer } from "./store";
+import {
+	assertNoActiveKeyConflict,
+	PeerStore,
+	pendingPeerIdentity,
+	type ActivePeer,
+	type CreatedPending,
+	type PairAccess,
+	type PendingPeer,
+} from "./store";
 
 /** The pairing a transport proof or commit is bound to. */
 interface TransportBinding {
@@ -85,6 +101,10 @@ const MAX_FEDERATION_CONNECTIONS_PER_IP = 64;
 /** Concurrent pre-handshake TLS sockets per IP; each raw socket closes exactly once. */
 export const MAX_TLS_HANDSHAKES_PER_IP = 32;
 const MAX_PAIRING_STARTS_PER_MINUTE = 30;
+const CONFIRM_RETRY_MS = 1_000;
+const PENDING_SWEEP_MS = 1_000;
+/** Finished pairings `pairingOutcome` still answers for, and responder rejections a confirm is refused against. */
+const MAX_REMEMBERED_PAIRINGS = 256;
 
 export interface FederationLogger {
 	debug?(message: string, fields?: Record<string, unknown>): void;
@@ -169,18 +189,34 @@ export interface FederationServiceOptions {
 		messageResponseMs?: number;
 		/** How long a half-closed connection waits for the peer to close. Default 1s. */
 		closeGraceMs?: number;
+		/** How long a pairing waits for both operators to answer. Default 10 minutes. */
+		pendingMs?: number;
+		/** How often an accepted initiator re-sends its confirm while the other operator has not answered. Default 1s. */
+		confirmRetryMs?: number;
 	};
 }
 
-export interface PendingApproval {
+/** A pairing waiting for operators, as both machines show it. */
+export interface PendingPairing {
 	pairingId: string;
-	fingerprint: string;
 	role: "initiator" | "responder";
-	peer: PairIdentity;
+	/** Six digits both operators compare. */
+	code: string;
+	peer: { machineUuid: string; displayName: string; listenEndpoint: string };
 	createdAt: number;
 	expiresAt: number;
-	approved: boolean;
+	/** The local operator's answer is recorded. */
+	accepted: boolean;
 }
+
+export type PairingOutcome =
+	| { state: "pending" }
+	| { state: "active"; machineUuid: string }
+	| { state: "rejected"; by: "local" | "remote" }
+	| { state: "expired" }
+	/** Lost the both-initiated tie-break to pairing `by`. */
+	| { state: "superseded"; by: string }
+	| { state: "failed"; error: string };
 
 export interface RemoteAgent {
 	address: string;
@@ -230,6 +266,14 @@ function messageOf(error: unknown): string {
  */
 const SAFE_PAIR_ERROR_MESSAGES: ReadonlySet<string> = new Set([
 	"Pairing window is closed",
+	PAIRING_VERSION_MESSAGE,
+	"Expected pair_reveal",
+	"Pairing reveal does not match its commitment",
+	"Responder has not accepted this pairing yet",
+	"The other operator rejected this pairing",
+	"Pairing was cancelled",
+	"Cancel transcript hash mismatch",
+	"Invalid pairing cancel signature",
 	"Pairing start rate limit exceeded",
 	"Cannot pair a machine with itself",
 	"Pairing ID has already been used",
@@ -239,11 +283,9 @@ const SAFE_PAIR_ERROR_MESSAGES: ReadonlySet<string> = new Set([
 	"Unknown responder pairing",
 	"Peer machine UUID is already paired with different keys",
 	"Peer key material is already paired under another machine UUID",
-	"Responder has not approved this fingerprint",
 	"Confirm transcript hash mismatch",
-	"Approved fingerprint no longer matches the transcript",
 	"Invalid initiator pairing signature",
-	"Pairing is not confirmed and approved",
+	"Pairing is not confirmed and accepted",
 	"Transport transcript hash mismatch",
 	"Expected initiator transport proof",
 	"Transport proof binding mismatch",
@@ -265,7 +307,7 @@ const SAFE_PAIR_ERROR_MESSAGES: ReadonlySet<string> = new Set([
 	"Presence is expired or has an invalid validity window",
 	"Invalid presence signature",
 	"Presence replay detected",
-	"Plaintext listener only accepts pair_start and pair_confirm",
+	"Plaintext listener only accepts pair_start, pair_confirm, and pair_cancel",
 	"Expected transport challenge, presence, message, read, revive, or endpoint frame",
 	"Endpoint update is expired or has an invalid validity window",
 	"Invalid endpoint update signature",
@@ -286,9 +328,14 @@ const GENERIC_PAIR_ERROR_MESSAGES: Record<string, string> = {
 	federation_rejected: "Federation request rejected",
 	unexpected_message: "Unexpected message",
 	approval_required: "Responder approval required",
+	pairing_closed: "Pairing window is closed",
+	pair_rejected: "Pairing was rejected",
+	pairing_version: PAIRING_VERSION_MESSAGE,
 };
 
-function pairError(code: string, error: unknown, pairingId?: string): PairMessage {
+/** A `pair_error` frame; a {@link PairingError} keeps its stable code, anything else gets `fallbackCode`. */
+function pairError(fallbackCode: string, error: unknown, pairingId?: string): PairMessage {
+	const code = error instanceof PairingError ? error.code : fallbackCode;
 	const detail = messageOf(error);
 	const message = SAFE_PAIR_ERROR_MESSAGES.has(detail)
 		? detail
@@ -299,6 +346,11 @@ function pairError(code: string, error: unknown, pairingId?: string): PairMessag
 		code,
 		message: sanitizeSafeText(message, 512) || "Request rejected",
 	};
+}
+
+/** The error a `pair_error` reply becomes on the requesting side, keeping the peer's code. */
+function remotePairError(reply: PairError): PairingError {
+	return new PairingError(reply.code, `${reply.code}: ${reply.message}`);
 }
 
 function proofPayload(proof: PairTransportProof): Omit<PairTransportProof, "signature"> {
@@ -366,10 +418,6 @@ function certificatePublicKeyHash(certificateDer: Uint8Array): string {
 	return createHash("sha256").update(der).digest("base64url");
 }
 
-function sameIdentity(left: PairIdentity, right: PairIdentity): boolean {
-	return canonicalJson(left) === canonicalJson(right);
-}
-
 export class FederationService {
 	#options: FederationServiceOptions;
 	#identity: IdentityMaterial;
@@ -394,6 +442,12 @@ export class FederationService {
 	#relayClient: FederationRelayClient | undefined;
 	#lastTransportByPeer = new Map<string, FederationTransportKind>();
 	#directFailedUntilByPeer = new Map<string, number>();
+	#pendingSweepTimer: NodeJS.Timeout | undefined;
+	/** Outcomes of pairings that left the pending store, for {@link pairingOutcome}. */
+	#outcomes = new Map<string, PairingOutcome>();
+	/** Responder pairings the local operator rejected: pairing ID -> transcript hash. */
+	#rejectedHere = new Map<string, string>();
+	#confirmLoops = new Set<string>();
 	#started = false;
 
 	constructor(options: FederationServiceOptions, store: PeerStore) {
@@ -558,6 +612,12 @@ export class FederationService {
 		}
 		this.#presenceTimer = setInterval(() => void this.broadcastPresence(), PRESENCE_HEARTBEAT_MS);
 		this.#presenceTimer.unref();
+		this.#pendingSweepTimer = setInterval(() => void this.#sweepExpiredPending(), PENDING_SWEEP_MS);
+		this.#pendingSweepTimer.unref();
+		// An initiator restarted after its operator accepted picks the confirm and transport back up.
+		for (const pending of this.#store.listPending()) {
+			if (pending.role === "initiator" && pending.accepted) this.#startConfirmLoop(pending.pairingId);
+		}
 		this.#options.logger?.info?.("OMP federation listening", {
 			pairingEndpoint: this.pairingEndpoint,
 			federationEndpoint: this.federationEndpoint,
@@ -569,6 +629,8 @@ export class FederationService {
 		this.#relayClient?.setIncomingTunnelHandler(undefined);
 		if (this.#presenceTimer) clearInterval(this.#presenceTimer);
 		this.#presenceTimer = undefined;
+		clearInterval(this.#pendingSweepTimer);
+		this.#pendingSweepTimer = undefined;
 		for (const socket of this.#sockets) socket.destroy();
 		this.#sockets.clear();
 		await this.#closeServer(this.#pairingServer);
@@ -586,120 +648,145 @@ export class FederationService {
 		return { expiresAt: this.#pairingWindowUntil };
 	}
 
-	listPending(): PendingApproval[] {
-		return this.#store.listPending().map(pending => this.#pendingApproval(pending));
+	/** Refuse inbound pair requests again; pairings already under way are unaffected. */
+	closePairingWindow(): void {
+		this.#pairingWindowUntil = 0;
 	}
 
-	async approve(pairingId: string, expectedFingerprint: string): Promise<PendingApproval> {
-		const pending = this.#store.getPending(pairingId);
-		if (!pending) throw new Error("Unknown or expired pairing");
-		const actual = envelopeFingerprint(pending.transcript);
-		if (!fingerprintsEqual(actual, pending.transcriptHash)) throw new Error("Stored transcript hash is invalid");
-		if (!fingerprintsEqual(actual, expectedFingerprint))
-			throw new Error("Fingerprint does not match the pairing transcript");
-		const updated = await this.#store.approvePending(pairingId, actual);
-		return this.#pendingApproval(updated);
+	listPending(): PendingPairing[] {
+		return this.#store.listPending().map(pending => this.#pendingPairing(pending));
 	}
 
 	/**
-	 * Start pairing and return the fingerprint for local verification; Confirm is a separate explicit step.
-	 * Accepts either `host:port` (direct TCP) or `relay:<machineUuid>` (zero-knowledge relay pairing).
+	 * Run the four-frame commit-then-reveal handshake and record the pairing for
+	 * both operators to compare. Accepts `host:port` (direct TCP) or
+	 * `relay:<machineUuid>` (zero-knowledge relay pairing). A `pair_error` reply
+	 * rejects with a {@link PairingError} carrying the peer's code.
 	 */
-	async requestPair(endpointText: string): Promise<PendingApproval> {
+	async requestPair(endpointText: string): Promise<PendingPairing> {
 		this.#requireStarted();
 		const relayMatch = /^relay:([A-Za-z0-9_-]{16,64})$/.exec(endpointText.trim());
 		const endpoint = relayMatch ? undefined : parseEndpoint(endpointText);
 		const relayTargetUuid = relayMatch?.[1];
 		const pairingId = randomBase64Url(16);
 		const initiatorNonce = randomBase64Url(16);
+		const initiator = this.identity;
 		const start: PairStart = {
 			kind: "pair_start",
 			pairingId,
-			initiatorNonce,
-			initiator: this.identity,
+			initiatorCommitment: pairNonceCommitment(pairingId, initiatorNonce, initiator),
+			initiator,
 		};
-		const rawResponse = await this.#pairingRequest(endpoint, start, relayTargetUuid);
-		const response = parsePairMessage(rawResponse);
-		if (response.kind === "pair_error") throw new Error(`${response.code}: ${response.message}`);
-		if (response.kind !== "pair_response") throw new Error("Expected pair_response");
-		if (response.pairingId !== pairingId || response.initiatorNonce !== initiatorNonce) {
-			throw new Error("Pairing response does not match the request");
+		const { channel, response: rawResponse } = await this.#openPairingExchange(endpoint, start, relayTargetUuid);
+		let transcript: PairTranscript;
+		let transcriptHash: string;
+		try {
+			const response = parsePairMessage(rawResponse);
+			if (response.kind === "pair_error") throw remotePairError(response);
+			if (response.kind !== "pair_response") throw new Error("Expected pair_response");
+			if (response.pairingId !== pairingId) throw new Error("Pairing response does not match the request");
+			if (response.responder.machineUuid === initiator.machineUuid) {
+				throw new Error("Cannot pair a machine with itself");
+			}
+			if (relayTargetUuid && response.responder.machineUuid !== relayTargetUuid) {
+				throw new Error("Responder is not the relay target machine");
+			}
+			transcript = {
+				protocol: FEDERATION_PROTOCOL,
+				kind: "pair-transcript",
+				pairingId,
+				initiatorNonce,
+				responderNonce: response.responderNonce,
+				initiator,
+				responder: response.responder,
+			};
+			channel.write({ kind: "pair_reveal", pairingId, initiatorNonce } satisfies PairReveal);
+			const ack = parsePairMessage(await channel.read());
+			if (ack.kind === "pair_error") throw remotePairError(ack);
+			if (ack.kind !== "pair_reveal_ack" || ack.pairingId !== pairingId) throw new Error("Expected pair_reveal_ack");
+			transcriptHash = envelopeFingerprint(transcript);
+			if (!fingerprintsEqual(transcriptHash, ack.transcriptHash)) {
+				throw new Error("Responder transcript hash mismatch");
+			}
+			if (
+				!verifyEnvelope(response.responder.envelopePublicKey, DOMAINS.responder, transcript, ack.responderSignature)
+			) {
+				throw new Error("Invalid responder pairing signature");
+			}
+			channel.end();
+		} finally {
+			channel.destroy();
 		}
-		if (!sameIdentity(response.initiator, start.initiator))
-			throw new Error("Responder changed the initiator identity");
-		const transcript: PairTranscript = {
-			protocol: FEDERATION_PROTOCOL,
-			kind: "pair-transcript",
-			pairingId,
-			initiatorNonce,
-			responderNonce: response.responderNonce,
-			initiator: start.initiator,
-			responder: response.responder,
-		};
-		const fingerprint = envelopeFingerprint(transcript);
-		if (!fingerprintsEqual(fingerprint, response.transcriptHash))
-			throw new Error("Responder transcript hash mismatch");
-		if (
-			!verifyEnvelope(
-				response.responder.envelopePublicKey,
-				DOMAINS.responder,
-				transcript,
-				response.responderSignature,
-			)
-		) {
-			throw new Error("Invalid responder pairing signature");
-		}
-		const pending = await this.#store.createPending({
+		const created = await this.#store.createPending({
 			pairingId,
 			transcript,
-			transcriptHash: fingerprint,
+			transcriptHash,
 			role: "initiator",
+			ttlMs: this.#options.timeouts?.pendingMs,
 		});
-		return this.#pendingApproval(pending);
+		this.#recordSuperseded(created);
+		return this.#pendingPairing(created.pending);
 	}
 
-	/** Confirm an approved initiator pairing, then perform mutual transport proofs and commits. */
-	async confirmPair(pairingId: string): Promise<ActivePeer> {
+	/**
+	 * Record the local operator's yes and the access it grants the peer. On the
+	 * initiator this starts the background confirm loop; the responder acks the
+	 * initiator's confirm once this answer is recorded.
+	 */
+	async acceptPair(pairingId: string, access: PairAccess): Promise<void> {
 		this.#requireStarted();
-		let pending = this.#store.getPending(pairingId);
-		if (!pending || pending.role !== "initiator") throw new Error("Unknown initiator pairing");
-		if (!pending.approved || !pending.approvedFingerprint) throw new Error("Pairing has not been approved locally");
-		if (!fingerprintsEqual(pending.approvedFingerprint, envelopeFingerprint(pending.transcript))) {
-			throw new Error("Approved fingerprint no longer matches the transcript");
+		const pending = this.#store.getPending(pairingId);
+		if (!pending) throw new Error("Unknown or expired pairing");
+		// The operator compared a code derived from this hash; it must still describe the stored transcript.
+		if (!fingerprintsEqual(envelopeFingerprint(pending.transcript), pending.transcriptHash)) {
+			throw new Error("Stored transcript hash is invalid");
 		}
-		if (!pending.remoteConfirmReceived) {
-			const confirm: PairConfirm = {
-				kind: "pair_confirm",
-				pairingId,
-				transcriptHash: pending.transcriptHash,
-				initiatorSignature: signEnvelope(
-					this.#identity.envelopePrivateKeyPem,
-					DOMAINS.initiator,
-					pending.transcript,
-				),
-			};
-			const response = parsePairMessage(
-				await this.#pairingRequest(
-					parseEndpoint(pending.transcript.responder.listenEndpoint),
-					confirm,
-					pending.transcript.responder.machineUuid,
-				),
-			);
-			if (response.kind === "pair_error") throw new Error(`${response.code}: ${response.message}`);
-			if (
-				response.kind !== "pair_confirm_ack" ||
-				response.pairingId !== pairingId ||
-				!fingerprintsEqual(response.transcriptHash, pending.transcriptHash)
-			) {
-				throw new Error("Invalid pair_confirm_ack");
-			}
-			pending = await this.#store.updatePending(pairingId, current => ({
-				...current,
-				localConfirmSent: true,
-				remoteConfirmReceived: true,
-			}));
+		const accepted = await this.#store.acceptPending(pairingId, access);
+		if (accepted.role === "initiator") this.#startConfirmLoop(pairingId);
+	}
+
+	/**
+	 * Record the local operator's no and drop the pending record. An initiator
+	 * tells the responder with a signed `pair_cancel`; a responder refuses the
+	 * initiator's next confirm with `pair_rejected`.
+	 */
+	async rejectPair(pairingId: string): Promise<void> {
+		const pending = this.#store.getPending(pairingId);
+		if (!pending) throw new Error("Unknown or expired pairing");
+		await this.#store.deletePending(pairingId);
+		this.#recordOutcome(pairingId, { state: "rejected", by: "local" });
+		if (pending.role === "responder") {
+			this.#remember(this.#rejectedHere, pairingId, pending.transcriptHash);
+			return;
 		}
-		return this.#establishTransport(pending);
+		if (!this.#started) return;
+		const unsigned: Omit<PairCancel, "initiatorSignature"> = {
+			kind: "pair_cancel",
+			pairingId,
+			transcriptHash: pending.transcriptHash,
+		};
+		const cancel: PairCancel = {
+			...unsigned,
+			initiatorSignature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.pairCancel, unsigned),
+		};
+		const responder = pending.transcript.responder;
+		try {
+			await this.#pairingRequest(parseEndpoint(responder.listenEndpoint), cancel, responder.machineUuid);
+		} catch (error) {
+			// The responder's record expires on its own; the local answer is already final.
+			this.#options.logger?.debug?.("Could not deliver pairing cancel", { error: messageOf(error) });
+		}
+	}
+
+	/** Where a pairing stands; answers for finished pairings too, within a bounded memory. */
+	pairingOutcome(pairingId: string): PairingOutcome {
+		const recorded = this.#outcomes.get(pairingId);
+		if (recorded) return recorded;
+		if (this.#store.getPending(pairingId)) return { state: "pending" };
+		const active = this.#store.listActive().find(peer => peer.pairingId === pairingId);
+		if (active) return { state: "active", machineUuid: active.machineUuid };
+		if (this.#store.hasExpiredPending(pairingId)) return { state: "expired" };
+		return { state: "failed", error: "Unknown pairing" };
 	}
 
 	getRoster(): FederationRoster {
@@ -1172,17 +1259,125 @@ export class FederationService {
 		};
 	}
 
-	#pendingApproval(pending: PendingPeer): PendingApproval {
-		const peer = pending.role === "initiator" ? pending.transcript.responder : pending.transcript.initiator;
+	#pendingPairing(pending: PendingPeer): PendingPairing {
+		const peer = pendingPeerIdentity(pending);
 		return {
 			pairingId: pending.pairingId,
-			fingerprint: envelopeFingerprint(pending.transcript),
 			role: pending.role,
-			peer,
+			code: pairingCode(pending.transcriptHash),
+			peer: { machineUuid: peer.machineUuid, displayName: peer.displayName, listenEndpoint: peer.listenEndpoint },
 			createdAt: pending.createdAt,
 			expiresAt: pending.expiresAt,
-			approved: pending.approved,
+			accepted: pending.accepted !== undefined,
 		};
+	}
+
+	/** Bounded insertion-ordered memory: the oldest entry goes once the bound is reached. */
+	#remember<T>(map: Map<string, T>, key: string, value: T): void {
+		map.delete(key);
+		map.set(key, value);
+		if (map.size > MAX_REMEMBERED_PAIRINGS) {
+			const oldest = map.keys().next().value;
+			if (oldest !== undefined) map.delete(oldest);
+		}
+	}
+
+	#recordOutcome(pairingId: string, outcome: PairingOutcome): void {
+		this.#remember(this.#outcomes, pairingId, outcome);
+	}
+
+	#recordSuperseded(created: CreatedPending): void {
+		for (const item of created.superseded) {
+			this.#recordOutcome(item.pairingId, { state: "superseded", by: item.by });
+		}
+	}
+
+	async #sweepExpiredPending(): Promise<void> {
+		try {
+			for (const pending of await this.#store.removeExpiredPending()) {
+				if (!this.#outcomes.has(pending.pairingId)) this.#recordOutcome(pending.pairingId, { state: "expired" });
+			}
+		} catch (error) {
+			this.#options.logger?.debug?.("Could not remove expired pairings", { error: messageOf(error) });
+		}
+	}
+
+	#startConfirmLoop(pairingId: string): void {
+		if (this.#confirmLoops.has(pairingId)) return;
+		this.#confirmLoops.add(pairingId);
+		void this.#runConfirmLoop(pairingId)
+			.catch(error => {
+				this.#options.logger?.warn?.("Pairing confirm loop failed", { error: messageOf(error) });
+			})
+			.finally(() => this.#confirmLoops.delete(pairingId));
+	}
+
+	/**
+	 * Initiator side once its operator accepted: send `pair_confirm` until the
+	 * responder's operator answers, then run the transport proofs and commits.
+	 * Network failures retry until the pending record expires; a refusal from the
+	 * peer ends the pairing.
+	 */
+	async #runConfirmLoop(pairingId: string): Promise<void> {
+		const retryMs = this.#options.timeouts?.confirmRetryMs ?? CONFIRM_RETRY_MS;
+		while (this.#started) {
+			let pending = this.#store.getPending(pairingId);
+			if (!pending) {
+				if (this.pairingOutcome(pairingId).state === "expired") {
+					await this.#store.deletePending(pairingId);
+					this.#recordOutcome(pairingId, { state: "expired" });
+				}
+				return;
+			}
+			try {
+				if (!pending.remoteConfirmReceived) pending = await this.#sendConfirm(pending);
+				const active = await this.#establishTransport(pending);
+				this.#recordOutcome(pairingId, { state: "active", machineUuid: active.machineUuid });
+				return;
+			} catch (error) {
+				if (error instanceof PairingError && error.code !== PAIR_ERROR.approvalRequired) {
+					if (!this.#store.getPending(pairingId)) return;
+					await this.#store.deletePending(pairingId);
+					this.#recordOutcome(
+						pairingId,
+						error.code === PAIR_ERROR.rejected
+							? { state: "rejected", by: "remote" }
+							: { state: "failed", error: error.message },
+					);
+					return;
+				}
+				if (!(error instanceof PairingError)) {
+					this.#options.logger?.debug?.("Pairing confirm attempt failed; retrying", { error: messageOf(error) });
+				}
+			}
+			await Bun.sleep(retryMs);
+		}
+	}
+
+	async #sendConfirm(pending: PendingPeer): Promise<PendingPeer> {
+		const confirm: PairConfirm = {
+			kind: "pair_confirm",
+			pairingId: pending.pairingId,
+			transcriptHash: pending.transcriptHash,
+			initiatorSignature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.initiator, pending.transcript),
+		};
+		const responder = pending.transcript.responder;
+		const response = parsePairMessage(
+			await this.#pairingRequest(parseEndpoint(responder.listenEndpoint), confirm, responder.machineUuid),
+		);
+		if (response.kind === "pair_error") throw remotePairError(response);
+		if (
+			response.kind !== "pair_confirm_ack" ||
+			response.pairingId !== pending.pairingId ||
+			!fingerprintsEqual(response.transcriptHash, pending.transcriptHash)
+		) {
+			throw new Error("Invalid pair_confirm_ack");
+		}
+		return this.#store.updatePending(pending.pairingId, current => ({
+			...current,
+			localConfirmSent: true,
+			remoteConfirmReceived: true,
+		}));
 	}
 
 	#remoteAgent(machineUuid: string, agent: PresenceAgent): RemoteAgent {
@@ -1195,7 +1390,7 @@ export class FederationService {
 			this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS,
 			"Pairing connection timed out",
 		);
-		// One request, one response: nothing legitimate pipelines on this port.
+		// Lockstep request and response frames: nothing legitimate pipelines on this port.
 		const channel = new FrameChannel(socket, {
 			maxQueuedFrames: 2,
 			closeGraceMs: this.#options.timeouts?.closeGraceMs,
@@ -1205,16 +1400,16 @@ export class FederationService {
 			const message = parsePairMessage(await channel.read());
 			pairingId = "pairingId" in message ? message.pairingId : undefined;
 			if (message.kind === "pair_start") {
-				const response = await this.#handleStart(message);
-				channel.write(response);
+				await this.#handleStart(channel, message);
 			} else if (message.kind === "pair_confirm") {
-				const response = await this.#handleConfirm(message);
-				channel.write(response);
+				channel.write(await this.#handleConfirm(message));
+			} else if (message.kind === "pair_cancel") {
+				channel.write(await this.#handleCancel(message));
 			} else {
 				channel.write(
 					pairError(
 						"unexpected_message",
-						new Error("Plaintext listener only accepts pair_start and pair_confirm"),
+						new Error("Plaintext listener only accepts pair_start, pair_confirm, and pair_cancel"),
 						pairingId,
 					),
 				);
@@ -1230,8 +1425,13 @@ export class FederationService {
 		}
 	}
 
-	async #handleStart(start: PairStart): Promise<PairResponse> {
-		if (Date.now() >= this.#pairingWindowUntil) throw new Error("Pairing window is closed");
+	/**
+	 * Responder half of the handshake on one connection: answer the commitment
+	 * with our nonce, check the revealed nonce against it, and only then record
+	 * the pairing and sign the transcript.
+	 */
+	async #handleStart(channel: FrameChannel, start: PairStart): Promise<void> {
+		if (Date.now() >= this.#pairingWindowUntil) throw new PairingError(PAIR_ERROR.closed, "Pairing window is closed");
 		const now = Date.now();
 		this.#pairingStarts = this.#pairingStarts.filter(timestamp => timestamp > now - 60_000);
 		if (this.#pairingStarts.length >= MAX_PAIRING_STARTS_PER_MINUTE)
@@ -1240,51 +1440,61 @@ export class FederationService {
 		if (start.initiator.machineUuid === this.#identity.machineUuid)
 			throw new Error("Cannot pair a machine with itself");
 		assertNoActiveKeyConflict(this.#store.listActive(), start.initiator);
+		if (this.#store.hasSeenPairing(start.pairingId)) throw new Error("Pairing ID has already been used");
 		const responderNonce = randomBase64Url(16);
+		const responder = this.identity;
+		channel.write({
+			kind: "pair_response",
+			pairingId: start.pairingId,
+			responderNonce,
+			responder,
+		} satisfies PairResponse);
+		const reveal = parsePairMessage(await channel.read());
+		if (reveal.kind !== "pair_reveal" || reveal.pairingId !== start.pairingId)
+			throw new Error("Expected pair_reveal");
+		const commitment = pairNonceCommitment(start.pairingId, reveal.initiatorNonce, start.initiator);
+		if (!fingerprintsEqual(commitment, start.initiatorCommitment)) {
+			throw new Error("Pairing reveal does not match its commitment");
+		}
 		const transcript: PairTranscript = {
 			protocol: FEDERATION_PROTOCOL,
 			kind: "pair-transcript",
 			pairingId: start.pairingId,
-			initiatorNonce: start.initiatorNonce,
+			initiatorNonce: reveal.initiatorNonce,
 			responderNonce,
 			initiator: start.initiator,
-			responder: this.identity,
+			responder,
 		};
 		const transcriptHash = envelopeFingerprint(transcript);
-		await this.#store.createPending({
+		const created = await this.#store.createPending({
 			pairingId: start.pairingId,
 			transcript,
 			transcriptHash,
 			role: "responder",
-			now,
+			ttlMs: this.#options.timeouts?.pendingMs,
 		});
-		return {
-			kind: "pair_response",
+		this.#recordSuperseded(created);
+		channel.write({
+			kind: "pair_reveal_ack",
 			pairingId: start.pairingId,
-			initiatorNonce: start.initiatorNonce,
-			responderNonce,
-			initiator: start.initiator,
-			responder: this.identity,
 			transcriptHash,
 			responderSignature: signEnvelope(this.#identity.envelopePrivateKeyPem, DOMAINS.responder, transcript),
-		};
+		} satisfies PairRevealAck);
 	}
 
 	async #handleConfirm(confirm: PairConfirm): Promise<PairMessage> {
+		const rejected = this.#rejectedHere.get(confirm.pairingId);
+		if (rejected !== undefined && fingerprintsEqual(rejected, confirm.transcriptHash)) {
+			return pairError(
+				PAIR_ERROR.rejected,
+				new Error("The other operator rejected this pairing"),
+				confirm.pairingId,
+			);
+		}
 		const pending = this.#store.getPending(confirm.pairingId);
 		if (!pending || pending.role !== "responder") throw new Error("Unknown responder pairing");
 		if (!fingerprintsEqual(confirm.transcriptHash, pending.transcriptHash))
 			throw new Error("Confirm transcript hash mismatch");
-		if (!pending.approved || !pending.approvedFingerprint) {
-			return pairError(
-				"approval_required",
-				new Error("Responder has not approved this fingerprint"),
-				confirm.pairingId,
-			);
-		}
-		if (!fingerprintsEqual(pending.approvedFingerprint, envelopeFingerprint(pending.transcript))) {
-			throw new Error("Approved fingerprint no longer matches the transcript");
-		}
 		if (
 			!verifyEnvelope(
 				pending.transcript.initiator.envelopePublicKey,
@@ -1294,6 +1504,13 @@ export class FederationService {
 			)
 		) {
 			throw new Error("Invalid initiator pairing signature");
+		}
+		if (!pending.accepted) {
+			return pairError(
+				PAIR_ERROR.approvalRequired,
+				new Error("Responder has not accepted this pairing yet"),
+				confirm.pairingId,
+			);
 		}
 		await this.#store.updatePending(confirm.pairingId, current => ({
 			...current,
@@ -1305,6 +1522,28 @@ export class FederationService {
 			pairingId: confirm.pairingId,
 			transcriptHash: pending.transcriptHash,
 		};
+	}
+
+	/** The initiator's operator said no: drop the record and answer that the pairing is now rejected. */
+	async #handleCancel(cancel: PairCancel): Promise<PairMessage> {
+		const pending = this.#store.getPending(cancel.pairingId);
+		if (!pending || pending.role !== "responder") throw new Error("Unknown responder pairing");
+		if (!fingerprintsEqual(cancel.transcriptHash, pending.transcriptHash))
+			throw new Error("Cancel transcript hash mismatch");
+		const { initiatorSignature, ...unsigned } = cancel;
+		if (
+			!verifyEnvelope(
+				pending.transcript.initiator.envelopePublicKey,
+				DOMAINS.pairCancel,
+				unsigned,
+				initiatorSignature,
+			)
+		) {
+			throw new Error("Invalid pairing cancel signature");
+		}
+		await this.#store.deletePending(cancel.pairingId);
+		this.#recordOutcome(cancel.pairingId, { state: "rejected", by: "remote" });
+		return pairError(PAIR_ERROR.rejected, new Error("Pairing was cancelled"), cancel.pairingId);
 	}
 
 	async #handleFederationSocket(socket: TLSSocket): Promise<void> {
@@ -1403,7 +1642,7 @@ export class FederationService {
 		if (pending.role !== "responder") throw new Error("Unauthenticated peer");
 		const initiator = pending.transcript.initiator;
 		this.#verifyPeerCertificate(socket, initiator);
-		if (!pending.approved || !pending.remoteConfirmReceived) throw new Error("Pairing is not confirmed and approved");
+		if (!pending.accepted || !pending.remoteConfirmReceived) throw new Error("Pairing is not confirmed and accepted");
 		if (!fingerprintsEqual(initiatorChallenge.transcriptHash, pending.transcriptHash)) {
 			throw new Error("Transport transcript hash mismatch");
 		}
@@ -1416,6 +1655,7 @@ export class FederationService {
 		);
 		// Persist before committing so the initiator never activates a pairing this side lost.
 		const active = await this.#store.activate({ pending, identity: initiator });
+		this.#recordOutcome(pending.pairingId, { state: "active", machineUuid: active.machineUuid });
 		this.#emitRosterChange();
 		channel.write(serverCommit);
 		await this.#waitForInitiatorEnd(socket);
@@ -1475,7 +1715,7 @@ export class FederationService {
 		const { channel } = await this.#connectTls(endpoint, responder);
 		const readResponder = async (): Promise<PairMessage> => {
 			const message = parsePairMessage(await channel.read());
-			if (message.kind === "pair_error") throw new Error(`${message.code}: ${message.message}`);
+			if (message.kind === "pair_error") throw remotePairError(message);
 			return message;
 		};
 		try {
@@ -1907,27 +2147,32 @@ export class FederationService {
 		channel.end();
 	}
 
+	/** One request and its response on the plaintext pairing port. */
 	async #pairingRequest(
 		endpoint: Endpoint | undefined,
 		message: PairMessage,
 		relayTargetUuid?: string,
 	): Promise<unknown> {
-		const connectMs = this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS;
-		const runOverSocket = async (socket: Socket, alreadyConnected: boolean): Promise<unknown> => {
-			this.#rememberSocket(socket);
-			this.#setDeadline(socket, connectMs, "Pairing request timed out");
-			const channel = new FrameChannel(socket, { closeGraceMs: this.#options.timeouts?.closeGraceMs });
-			try {
-				if (!alreadyConnected) await this.#waitForConnect(socket, "connect");
-				channel.write(message);
-				const response = await channel.read();
-				channel.end();
-				return response;
-			} finally {
-				channel.destroy();
-			}
-		};
+		const { channel, response } = await this.#openPairingExchange(endpoint, message, relayTargetUuid);
+		try {
+			channel.end();
+			return response;
+		} finally {
+			channel.destroy();
+		}
+	}
 
+	/**
+	 * Send the first frame on the plaintext pairing port and return its response
+	 * with the channel still open, direct first and over the relay when direct
+	 * fails before answering. The caller ends or destroys the channel.
+	 */
+	async #openPairingExchange(
+		endpoint: Endpoint | undefined,
+		message: PairMessage,
+		relayTargetUuid?: string,
+	): Promise<{ channel: FrameChannel; response: unknown }> {
+		const connectMs = this.#options.timeouts?.connectMs ?? CONNECT_TIMEOUT_MS;
 		const skipDirect =
 			Boolean(relayTargetUuid && this.#relayClient?.connected) &&
 			Date.now() < (this.#directFailedUntilByPeer.get(relayTargetUuid!) ?? 0);
@@ -1941,9 +2186,7 @@ export class FederationService {
 				await this.#waitForConnect(socket, "connect");
 				this.#setDeadline(socket, connectMs, "Pairing request timed out");
 				channel.write(message);
-				const response = await channel.read();
-				channel.end();
-				return response;
+				return { channel, response: await channel.read() };
 			} catch (directError) {
 				channel.destroy();
 				if (!this.#relayClient?.connected || !relayTargetUuid) throw directError;
@@ -1955,7 +2198,16 @@ export class FederationService {
 			throw new Error("Relay pairing requires a connected relay client and target machine UUID");
 		}
 		const relayedSocket = await this.#relayClient.connectViaRelay(relayTargetUuid, "pairing", connectMs);
-		return runOverSocket(relayedSocket, true);
+		this.#rememberSocket(relayedSocket);
+		this.#setDeadline(relayedSocket, connectMs, "Pairing request timed out");
+		const channel = new FrameChannel(relayedSocket, { closeGraceMs: this.#options.timeouts?.closeGraceMs });
+		try {
+			channel.write(message);
+			return { channel, response: await channel.read() };
+		} catch (error) {
+			channel.destroy();
+			throw error;
+		}
 	}
 
 	async #connectTlsOverStream(

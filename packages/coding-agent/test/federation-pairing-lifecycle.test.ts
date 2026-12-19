@@ -31,10 +31,12 @@ import { PeerStore } from "../src/irc/federation/store";
 import {
 	connectRawTls,
 	makeNode,
+	NO_ACCESS,
 	pairNodes,
 	stopTrackedNodes,
 	trackNode,
 	waitFor,
+	waitForOutcome,
 } from "./helpers/federation-test-helpers";
 
 afterEach(stopTrackedNodes);
@@ -128,7 +130,7 @@ describe("federation pairing lifecycle", () => {
 		expect(receivedByB.map(message => message.body)).toEqual(["still paired"]);
 	});
 
-	it("re-pairs with the same keys from default grants, and pairs again after removal", async () => {
+	it("re-pairs with the same keys from the grants answered again, and pairs again after removal", async () => {
 		const a = await makeNode("a");
 		const b = await makeNode("b");
 		const firstPairing = await pairNodes(a, b);
@@ -170,12 +172,14 @@ describe("federation pairing lifecycle", () => {
 		});
 		b.service.openPairingWindow();
 		const pending = await a.service.requestPair(b.service.pairingEndpoint);
-		await a.service.approve(pending.pairingId, pending.fingerprint);
-		await b.service.approve(pending.pairingId, pending.fingerprint);
-		const binding = { pairingId: pending.pairingId, transcriptHash: pending.fingerprint };
+		// Accept on A's store directly so no confirm loop runs while the test drives A's side by hand.
+		await a.store!.acceptPending(pending.pairingId, NO_ACCESS);
+		await b.service.acceptPair(pending.pairingId, NO_ACCESS);
+		const stored = a.store!.getPending(pending.pairingId)!;
+		const binding = { pairingId: pending.pairingId, transcriptHash: stored.transcriptHash };
 
 		// Drive A's confirm and transport by hand so B activates while A never reads B's commit.
-		const transcript = a.store!.getPending(pending.pairingId)!.transcript;
+		const transcript = stored.transcript;
 		const pairingSocket = connectTcp(parseEndpoint(b.service.pairingEndpoint));
 		const pairingChannel = new FrameChannel(pairingSocket);
 		const ack = await exchange(pairingChannel, {
@@ -247,7 +251,7 @@ describe("federation pairing lifecycle", () => {
 			message: "Federation request rejected",
 		});
 
-		// Even after the initiator restarts on its paired port, confirmPair still recovers without re-sending pair_confirm.
+		// After the initiator restarts on its paired port, it resumes the accepted pairing without re-sending pair_confirm.
 		const aEndpoint = a.service.pairingEndpoint;
 		await a.service.stop();
 		const restartedA = await FederationService.create({
@@ -262,8 +266,10 @@ describe("federation pairing lifecycle", () => {
 		trackNode({ directory: a.directory, service: restartedA });
 		a.service = restartedA;
 
-		const active = await a.service.confirmPair(pending.pairingId);
-		expect(active.machineUuid).toBe(b.identity.machineUuid);
+		expect(await waitForOutcome(a.service, pending.pairingId, "active")).toEqual({
+			state: "active",
+			machineUuid: b.identity.machineUuid,
+		});
 		expect(a.service.listPending()).toEqual([]);
 		const responderAfter = b.service.getRoster().peers;
 		expect(responderAfter).toHaveLength(1);

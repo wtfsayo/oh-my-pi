@@ -9,6 +9,7 @@ import { loadOrCreateIdentity, signEnvelope } from "../src/irc/federation/identi
 import { DOMAINS } from "../src/irc/federation/protocol";
 import { FederationRelayClient, FederationRelayServer } from "../src/irc/federation/relay";
 import { FederationService } from "../src/irc/federation/service";
+import { pairNodes } from "./helpers/federation-test-helpers";
 import {
 	buildStunBindingRequest,
 	buildStunBindingSuccessResponse,
@@ -237,12 +238,13 @@ describe("WAN NAT hole-punching and zero-knowledge relay transport", () => {
 			true,
 		);
 
-		// Pair over relay:<machineUuid>, then confirm (transport proof runs over hole-punched mTLS!).
-		svcB.openPairingWindow();
-		const pending = await svcA.requestPair(`relay:${svcB.identity.machineUuid}`);
-		await svcA.approve(pending.pairingId, pending.fingerprint);
-		await svcB.approve(pending.pairingId, pending.fingerprint);
-		await svcA.confirmPair(pending.pairingId);
+		// Pair over relay:<machineUuid>: the four-frame handshake runs through the relay, then the
+		// transport proof runs over hole-punched mTLS.
+		await pairNodes(
+			{ service: svcA },
+			{ service: svcB },
+			{ target: `relay:${svcB.identity.machineUuid}`, waitForPresence: false, timeoutMs: 10_000 },
+		);
 
 		await svcA.setPeerAcl(svcB.identity.machineUuid, { message: true });
 		await svcB.setPeerAcl(svcA.identity.machineUuid, { message: true });
@@ -330,11 +332,11 @@ describe("WAN NAT hole-punching and zero-knowledge relay transport", () => {
 			() => svcB.stop(),
 		);
 
-		svcB.openPairingWindow();
-		const pending = await svcA.requestPair(`relay:${svcB.identity.machineUuid}`);
-		await svcA.approve(pending.pairingId, pending.fingerprint);
-		await svcB.approve(pending.pairingId, pending.fingerprint);
-		await svcA.confirmPair(pending.pairingId);
+		await pairNodes(
+			{ service: svcA },
+			{ service: svcB },
+			{ target: `relay:${svcB.identity.machineUuid}`, waitForPresence: false, timeoutMs: 10_000 },
+		);
 
 		await svcA.setPeerAcl(svcB.identity.machineUuid, { message: true, revive: true });
 		await svcB.setPeerAcl(svcA.identity.machineUuid, { message: true, revive: true });

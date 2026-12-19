@@ -2,9 +2,14 @@ import { describe, expect, it } from "bun:test";
 import {
 	canonicalJson,
 	derivedFederationEndpoint,
+	FEDERATION_PROTOCOL,
 	fingerprintsEqual,
 	formatEndpoint,
 	isWildcardHost,
+	PAIR_ERROR,
+	pairingCode,
+	PairingError,
+	pairNonceCommitment,
 	parseEndpoint,
 	parsePairIdentity,
 	parsePairMessage,
@@ -14,8 +19,10 @@ import {
 	type AgentMessage,
 	type AgentMessageReceipt,
 	type PairIdentity,
+	type PairTranscript,
 	type Presence,
 } from "../src/irc/federation/protocol";
+import { envelopeFingerprint } from "../src/irc/federation/identity";
 
 const identity: PairIdentity = {
 	machineUuid: Buffer.alloc(16, 1).toString("base64url"),
@@ -110,16 +117,90 @@ describe("federation protocol", () => {
 	});
 
 	it("validates exact message schemas and canonical base64url fields", () => {
+		const pairingId = randomBase64Url(16);
+		const initiatorNonce = randomBase64Url(16);
 		const start = {
 			kind: "pair_start" as const,
-			pairingId: randomBase64Url(16),
-			initiatorNonce: randomBase64Url(16),
+			pairingId,
+			initiatorCommitment: pairNonceCommitment(pairingId, initiatorNonce, identity),
 			initiator: identity,
 		};
 		expect(parsePairMessage(start)).toEqual(start);
 		expect(() => parsePairMessage({ ...start, extra: true })).toThrow("Unknown field");
 		expect(() => parsePairMessage({ ...start, pairingId: "not+base64url" })).toThrow();
 		expect(() => parsePairMessage({ ...start, kind: "presence" })).toThrow();
+		// Revealing the nonce early next to the commitment is an unknown field, not a version mismatch.
+		expect(() => parsePairMessage({ ...start, initiatorNonce })).toThrow("Unknown field initiatorNonce");
+		const frames = [
+			{ kind: "pair_response", pairingId, responderNonce: randomBase64Url(16), responder: identity },
+			{ kind: "pair_reveal", pairingId, initiatorNonce },
+			{
+				kind: "pair_reveal_ack",
+				pairingId,
+				transcriptHash: randomBase64Url(32),
+				responderSignature: randomBase64Url(64),
+			},
+			{
+				kind: "pair_cancel",
+				pairingId,
+				transcriptHash: randomBase64Url(32),
+				initiatorSignature: randomBase64Url(64),
+			},
+		];
+		for (const frame of frames) {
+			expect<unknown>(parsePairMessage(frame)).toEqual(frame);
+			expect(() => parsePairMessage({ ...frame, extra: true })).toThrow("Unknown field");
+		}
+		expect(() => parsePairMessage({ ...frames[0], initiatorNonce })).toThrow("Unknown field initiatorNonce");
+		expect(() => parsePairMessage({ ...frames[1], initiatorNonce: randomBase64Url(32) })).toThrow(
+			"Invalid initiatorNonce length",
+		);
+	});
+
+	it("answers an old-shape pair_start with the stable pairing_version code", () => {
+		const old = {
+			kind: "pair_start",
+			pairingId: randomBase64Url(16),
+			initiatorNonce: randomBase64Url(16),
+			initiator: identity,
+		};
+		expect(() => parsePairMessage(old)).toThrow(PairingError);
+		expect(() => parsePairMessage(old)).toThrow(expect.objectContaining({ code: PAIR_ERROR.version }));
+	});
+
+	it("derives a six-digit pairing code that is stable per transcript and changes with every field", () => {
+		const transcript: PairTranscript = {
+			protocol: FEDERATION_PROTOCOL,
+			kind: "pair-transcript",
+			pairingId: randomBase64Url(16),
+			initiatorNonce: randomBase64Url(16),
+			responderNonce: randomBase64Url(16),
+			initiator: identity,
+			responder: { ...identity, machineUuid: Buffer.alloc(16, 9).toString("base64url"), displayName: "other" },
+		};
+		const hash = envelopeFingerprint(transcript);
+		const code = pairingCode(hash);
+		expect(code).toMatch(/^\d{6}$/);
+		expect(pairingCode(hash)).toBe(code);
+		// Known answer: SHA-256("omp-federation/1:pair-code\0" || 32 zero bytes), first four bytes big-endian mod 10^6.
+		const zeroHash = Buffer.alloc(32).toString("base64url");
+		const digest = new Bun.CryptoHasher("sha256")
+			.update("omp-federation/1:pair-code\0")
+			.update(Buffer.alloc(32))
+			.digest();
+		expect(pairingCode(zeroHash)).toBe(String(digest.readUInt32BE(0) % 1_000_000).padStart(6, "0"));
+		const variants: PairTranscript[] = [
+			{ ...transcript, pairingId: randomBase64Url(16) },
+			{ ...transcript, initiatorNonce: randomBase64Url(16) },
+			{ ...transcript, responderNonce: randomBase64Url(16) },
+			{ ...transcript, initiator: { ...transcript.initiator, displayName: "renamed" } },
+			{ ...transcript, responder: { ...transcript.responder, listenEndpoint: "127.0.0.1:47900" } },
+			{ ...transcript, responder: { ...transcript.responder, envelopePublicKey: randomBase64Url(32) } },
+		];
+		for (const variant of variants) {
+			expect(pairingCode(envelopeFingerprint(variant))).not.toBe(code);
+		}
+		expect(() => pairingCode("short")).toThrow();
 	});
 
 	it("rejects control, line-break, and bidi characters in peer display text", () => {
@@ -190,7 +271,7 @@ describe("federation protocol", () => {
 				parsePairMessage({
 					kind: "pair_start",
 					pairingId: randomBase64Url(16),
-					initiatorNonce: randomBase64Url(16),
+					initiatorCommitment: randomBase64Url(32),
 					initiator: { ...identity, listenEndpoint },
 				}),
 			).toThrow();

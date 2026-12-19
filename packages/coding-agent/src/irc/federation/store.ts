@@ -11,8 +11,8 @@ export interface PendingPeer {
 	role: "initiator" | "responder";
 	createdAt: number;
 	expiresAt: number;
-	approved: boolean;
-	approvedFingerprint?: string;
+	/** The local operator's answer; activation grants exactly these capabilities beside presence. */
+	accepted?: PairAccess;
 	/** Transient transport/commit fields are deliberately reset when the store is opened. */
 	transportVerified: boolean;
 	commitReceived: boolean;
@@ -25,6 +25,18 @@ export interface PeerAcl {
 	presence: boolean;
 	message: boolean;
 	revive: boolean;
+}
+
+/** What the local operator lets a newly paired machine do; presence is always granted. */
+export interface PairAccess {
+	message: boolean;
+	revive: boolean;
+}
+
+export interface CreatedPending {
+	pending: PendingPeer;
+	/** Pairings with the same peer that lost the tie-break, each with the pairing that replaced it. */
+	superseded: Array<{ pairingId: string; by: string }>;
 }
 
 export interface ActivePeer {
@@ -88,6 +100,31 @@ function migrateReplayState(state: PersistedState, now: number): void {
 	for (const [key, expiresAt] of Object.entries(state.seenMessages)) {
 		if (expiresAt <= now) delete state.seenMessages[key];
 	}
+}
+
+/**
+ * Pending records written before the commit-then-reveal handshake carry
+ * `approved`; they cannot finish under the new handshake, so every load drops
+ * them, including `#mutate` reloads.
+ */
+function dropOldShapePending(state: PersistedState): void {
+	state.pending = state.pending.filter(pending => !Object.hasOwn(pending, "approved"));
+}
+
+/** The other machine in a pending pairing. */
+export function pendingPeerIdentity(pending: PendingPeer): PairIdentity {
+	return pending.role === "initiator" ? pending.transcript.responder : pending.transcript.initiator;
+}
+
+/**
+ * Of two pairings with the same peer, the one both machines keep: the initiator
+ * whose machine UUID sorts first wins; from the same initiator, the newer wins.
+ */
+function preferredPending(existing: PendingPeer, incoming: PendingPeer): PendingPeer {
+	const existingInitiator = existing.transcript.initiator.machineUuid;
+	const incomingInitiator = incoming.transcript.initiator.machineUuid;
+	if (existingInitiator === incomingInitiator) return incoming;
+	return incomingInitiator < existingInitiator ? incoming : existing;
 }
 
 function resetTransient(pending: PendingPeer): PendingPeer {
@@ -163,6 +200,7 @@ export class PeerStore {
 			if (state.version !== 1 || !Array.isArray(state.pending) || !Array.isArray(state.active)) {
 				throw new Error("Unsupported or corrupt federation state");
 			}
+			dropOldShapePending(state);
 			state.pending = state.pending.filter(pending => !isExpired(pending, now)).map(resetTransient);
 			migrateReplayState(state, now);
 			state.bootstrapEpoch = Math.max(Date.now(), (state.bootstrapEpoch ?? 0) + 1);
@@ -184,6 +222,22 @@ export class PeerStore {
 	listPending(): PendingPeer[] {
 		const now = Date.now();
 		return this.#state.pending.filter(item => !isExpired(item, now));
+	}
+
+	/** Whether a pending record for this pairing is still stored but past its expiry. */
+	hasExpiredPending(pairingId: string, now = Date.now()): boolean {
+		const pending = this.#state.pending.find(item => item.pairingId === pairingId);
+		return pending !== undefined && isExpired(pending, now);
+	}
+
+	/** Remove pending records past their expiry and return them. */
+	async removeExpiredPending(now = Date.now()): Promise<PendingPeer[]> {
+		if (!this.#state.pending.some(item => isExpired(item, now))) return [];
+		return this.#mutate(state => {
+			const expired = state.pending.filter(item => isExpired(item, now));
+			state.pending = state.pending.filter(item => !isExpired(item, now));
+			return expired;
+		});
 	}
 
 	getActive(machineUuid: string): ActivePeer | undefined {
@@ -283,14 +337,21 @@ export class PeerStore {
 		return expiresAt !== undefined && expiresAt > Date.now();
 	}
 
+	/**
+	 * Record a verified pairing. At most one live pending exists per peer machine;
+	 * when this one meets another, {@link preferredPending} picks the survivor, so
+	 * two machines that initiated at once converge on the same pairing.
+	 */
 	async createPending(input: {
 		pairingId: string;
 		transcript: PairTranscript;
 		transcriptHash: string;
 		role: "initiator" | "responder";
 		now?: number;
-	}): Promise<PendingPeer> {
+		ttlMs?: number;
+	}): Promise<CreatedPending> {
 		const now = input.now ?? Date.now();
+		const ttlMs = input.ttlMs ?? PENDING_TTL_MS;
 		return this.#mutate(state => {
 			for (const [pairingId, expiresAt] of Object.entries(state.seenPairingIds)) {
 				if (expiresAt <= now) delete state.seenPairingIds[pairingId];
@@ -310,17 +371,29 @@ export class PeerStore {
 				transcriptHash: input.transcriptHash,
 				role: input.role,
 				createdAt: now,
-				expiresAt: now + PENDING_TTL_MS,
-				approved: false,
+				expiresAt: now + ttlMs,
 				transportVerified: false,
 				commitReceived: false,
 				localConfirmSent: false,
 				remoteConfirmReceived: false,
 			};
+			state.seenPairingIds[input.pairingId] = now + Math.max(ttlMs, PENDING_TTL_MS);
 			state.pending = state.pending.filter(item => !isExpired(item, now));
-			state.pending.push(pending);
-			state.seenPairingIds[input.pairingId] = now + PENDING_TTL_MS;
-			return pending;
+			const peerUuid = pendingPeerIdentity(pending).machineUuid;
+			const superseded: CreatedPending["superseded"] = [];
+			let survivor = pending;
+			for (const existing of state.pending) {
+				if (pendingPeerIdentity(existing).machineUuid !== peerUuid) continue;
+				const winner = preferredPending(existing, survivor);
+				const loser = winner === existing ? survivor : existing;
+				superseded.push({ pairingId: loser.pairingId, by: winner.pairingId });
+				survivor = winner;
+			}
+			const losers = new Set(superseded.map(item => item.pairingId));
+			state.pending = state.pending.filter(item => !losers.has(item.pairingId));
+			if (!losers.has(pending.pairingId)) state.pending.push(pending);
+			for (const item of superseded) item.by = survivor.pairingId;
+			return { pending, superseded };
 		});
 	}
 
@@ -334,12 +407,11 @@ export class PeerStore {
 		});
 	}
 
-	async approvePending(pairingId: string, fingerprint: string, now = Date.now()): Promise<PendingPeer> {
+	/** Record the local operator's yes and the access it grants; the peer keeps the remaining time to answer. */
+	async acceptPending(pairingId: string, access: PairAccess): Promise<PendingPeer> {
 		return this.updatePending(pairingId, pending => ({
 			...pending,
-			approved: true,
-			approvedFingerprint: fingerprint,
-			expiresAt: Math.max(pending.expiresAt, now + PENDING_TTL_MS),
+			accepted: { message: access.message, revive: access.revive },
 		}));
 	}
 
@@ -351,6 +423,8 @@ export class PeerStore {
 
 	async activate(input: { pending: PendingPeer; identity: PairIdentity; now?: number }): Promise<ActivePeer> {
 		const now = input.now ?? Date.now();
+		const accepted = input.pending.accepted;
+		if (!accepted) throw new Error("Pairing has not been accepted locally");
 		return this.#mutate(state => {
 			assertNoActiveKeyConflict(state.active, input.identity);
 			const existing = state.active.find(item => item.machineUuid === input.identity.machineUuid);
@@ -358,14 +432,14 @@ export class PeerStore {
 				state.pending = state.pending.filter(item => item.pairingId !== input.pending.pairingId);
 				return existing;
 			}
-			// A new same-key re-pair starts from default grants so stale ACLs are never carried over silently.
+			// A re-pair takes the grants this operator just chose, so stale ACLs are never carried over silently.
 			const active: ActivePeer = {
 				machineUuid: input.identity.machineUuid,
 				identity: input.identity,
 				transcriptHash: input.pending.transcriptHash,
 				pairingId: input.pending.pairingId,
 				pairedAt: now,
-				acl: { presence: true, message: false, revive: false },
+				acl: { presence: true, message: accepted.message, revive: accepted.revive },
 			};
 			state.active = state.active.filter(item => item.machineUuid !== active.machineUuid);
 			state.active.push(active);
@@ -454,6 +528,7 @@ export class PeerStore {
 			// Reload under the inter-process lock so a second omp process cannot overwrite newer state.
 			const stored = await readJsonFile<PersistedState>(this.#statePath);
 			if (stored) {
+				dropOldShapePending(stored);
 				migrateReplayState(stored, Date.now());
 				this.#state = stored;
 			}

@@ -4,22 +4,22 @@
 import { Args, Command, Flags, renderCommandHelp } from "@oh-my-pi/pi-utils/cli";
 import { federationHelp as commandHelp } from "../cli/command-help";
 import { daemonClient } from "../daemon/client";
-import { FEDERATION_MODULE_KIND, type FederationStatusSnapshot } from "../daemon/modules/federation";
+import {
+	FEDERATION_MODULE_KIND,
+	type FederationPairStatus,
+	type FederationStatusSnapshot,
+} from "../daemon/modules/federation";
 import type { DiscoveredPeer } from "../irc/federation/discovery";
 import type { AgentMessageReceipt, AgentReviveReceipt } from "../irc/federation/protocol";
 import { DEFAULT_RELAY_PORT, FederationRelayServer } from "../irc/federation/relay";
-import type { AgentReadResult, FederationRoster, PendingApproval } from "../irc/federation/service";
+import type { AgentReadResult, FederationRoster } from "../irc/federation/service";
 
 const ACTIONS = [
 	"status",
 	"start",
 	"stop",
 	"discover",
-	"window",
-	"pending",
 	"pair",
-	"approve",
-	"confirm",
 	"acl",
 	"remove",
 	"roster",
@@ -81,14 +81,21 @@ function formatDiscovered(peers: DiscoveredPeer[]): string {
 	return `${lines.join("\n")}\n`;
 }
 
-function formatPending(pending: PendingApproval[]): string {
-	if (pending.length === 0) return "No pending pairings.\n";
-	return `${pending
-		.map(
-			item =>
-				`- ${item.pairingId} (${item.role}, ${item.approved ? "approved" : "awaiting approval"}) · peer=${item.peer.displayName} (${item.peer.listenEndpoint})\n  fingerprint: ${item.fingerprint}`,
-		)
-		.join("\n")}\n`;
+function formatPairStatus(status: FederationPairStatus): string {
+	const lines = [`Pairing: ${status.phase}`];
+	if (status.peer) lines.push(`Machine: ${status.peer.displayName} (@${status.peer.alias})`);
+	if (status.code) lines.push(`Code: ${status.code.slice(0, 3)} ${status.code.slice(3)}`);
+	for (const candidate of status.candidates ?? []) {
+		lines.push(`- ${candidate.displayName} · ${candidate.endpoint} [${candidate.source}]`);
+	}
+	if (status.access) {
+		lines.push(
+			`Access: message=${status.access.message ? "on" : "off"} revive=${status.access.revive ? "on" : "off"}`,
+		);
+	}
+	if (status.error) lines.push(status.error);
+	if (status.hint) lines.push(status.hint);
+	return `${lines.join("\n")}\n`;
 }
 
 function formatRoster(roster: FederationRoster): string {
@@ -129,12 +136,11 @@ export default class Federation extends Command {
 			options: [...ACTIONS],
 		}),
 		target: Args.string({
-			description:
-				"Endpoint/discovered host (pair), pairingId (approve/confirm), or peer alias/UUID (acl/remove/send)",
+			description: "Endpoint/discovered host (pair) or peer alias/UUID (acl/remove/send/read/revive)",
 			required: false,
 		}),
 		extra: Args.string({
-			description: "Fingerprint (approve) or message body (send)",
+			description: "Message body (send) or remote target (read/revive)",
 			required: false,
 		}),
 	};
@@ -157,7 +163,6 @@ export default class Federation extends Command {
 		"no-stun": Flags.boolean({ description: "Disable built-in UDP STUN reflector (relay)" }),
 		timeout: Flags.integer({ description: "Discovery timeout in ms (discover)" }),
 		all: Flags.boolean({ description: "Include online Tailnet hosts without an open federation port (discover)" }),
-		duration: Flags.integer({ description: "Pairing window duration in seconds (window)" }),
 		message: Flags.boolean({ description: "Enable message ACL (acl)" }),
 		"no-message": Flags.boolean({ description: "Disable message ACL (acl)" }),
 		presence: Flags.boolean({ description: "Enable presence ACL (acl)" }),
@@ -173,9 +178,7 @@ export default class Federation extends Command {
 	static examples = [
 		"# Start federation daemon listener (auto-detects Tailscale/LAN IP + mDNS)\n  omp federation start",
 		"# Discover peers on LAN (mDNS) and Tailnet\n  omp federation discover",
-		"# Open a pairing window on the responder\n  omp federation window",
-		"# Request pairing with a discovered peer or host:port\n  omp federation pair 100.64.0.10:44270",
-		"# Approve matching fingerprint on both machines, then confirm on initiator\n  omp federation approve <pairingId> <fingerprint>\n  omp federation confirm <pairingId>",
+		"# Pair with another machine: run on both, then compare the code\n  omp federation pair\n  omp federation pair 100.64.0.10:44270",
 		"# Grant message ACL to a paired peer and inspect remote agents\n  omp federation acl studio --message\n  omp federation roster",
 	];
 
@@ -266,64 +269,10 @@ export default class Federation extends Command {
 				else process.stdout.write(formatDiscovered(result.peers));
 				return;
 			}
-			case "window": {
-				const params = flags.duration !== undefined ? { durationMs: flags.duration * 1000 } : undefined;
-				const result = await call<{ expiresAt: number }>("window", params);
-				if (flags.json) writeJson(result);
-				else process.stdout.write(`Pairing window open until ${new Date(result.expiresAt).toISOString()}\n`);
-				return;
-			}
-			case "pending": {
-				const result = await call<{ pending: PendingApproval[] }>("pending");
-				if (flags.json) writeJson(result);
-				else process.stdout.write(formatPending(result.pending));
-				return;
-			}
 			case "pair": {
-				if (!args.target) throw new Error("Usage: omp federation pair <host:port|discovered-name>");
-				const pending = await call<PendingApproval>("pair", { target: args.target });
-				if (flags.json) writeJson(pending);
-				else {
-					process.stdout.write(
-						`Pairing requested: ${pending.pairingId}\nPeer: ${pending.peer.displayName} (${pending.peer.listenEndpoint})\nFingerprint: ${pending.fingerprint}\nVerify this fingerprint on both machines, then run:\n  omp federation approve ${pending.pairingId} ${pending.fingerprint}\n`,
-					);
-				}
-				return;
-			}
-			case "approve": {
-				if (!args.target || !args.extra) {
-					throw new Error("Usage: omp federation approve <pairingId> <fingerprint>");
-				}
-				const approved = await call<PendingApproval>("approve", {
-					pairingId: args.target,
-					fingerprint: args.extra,
-				});
-				if (flags.json) writeJson(approved);
-				else {
-					process.stdout.write(
-						`Approved pairing ${approved.pairingId} (${approved.role}) for ${approved.peer.displayName}.\n${
-							approved.role === "initiator"
-								? `Finish pairing once the responder approves: omp federation confirm ${approved.pairingId}\n`
-								: "Wait for the initiator to run `omp federation confirm`.\n"
-						}`,
-					);
-				}
-				return;
-			}
-			case "confirm": {
-				if (!args.target) throw new Error("Usage: omp federation confirm <pairingId>");
-				const active = await call<{
-					machineUuid: string;
-					displayName: string;
-					endpoint: string;
-					acl: Record<string, boolean>;
-				}>("confirm", { pairingId: args.target });
-				if (flags.json) writeJson(active);
-				else {
-					process.stdout.write(
-						`Paired with ${active.displayName} (${active.machineUuid}) at ${active.endpoint}.\nDefault ACL: presence=on, message=off. Enable messaging with:\n  omp federation acl ${active.machineUuid} --message\n`,
-					);
-				}
+				const status = await call<FederationPairStatus>("pair", args.target ? { target: args.target } : {});
+				if (flags.json) writeJson(status);
+				else process.stdout.write(formatPairStatus(status));
 				return;
 			}
 			case "acl": {

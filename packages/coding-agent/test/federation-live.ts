@@ -27,8 +27,7 @@ import { IrcBus } from "../src/irc/bus";
 import type { IrcMessage } from "../src/irc/irc-types";
 import { loadOrCreateIdentity, type IdentityMaterial } from "../src/irc/federation/identity";
 import { formatEndpoint } from "../src/irc/federation/protocol";
-import type { PendingApproval } from "../src/irc/federation/service";
-import { FederationService } from "../src/irc/federation/service";
+import { FederationService, type PendingPairing } from "../src/irc/federation/service";
 import { discoverSessionAuthStorage } from "../src/session/auth-broker-config";
 import { AgentRegistry } from "../src/registry/agent-registry";
 
@@ -245,18 +244,13 @@ async function executeNodeCommand(node: LiveNode, command: Record<string, unknow
 			return node.service.openPairingWindow();
 		case "pending":
 			return node.service.listPending();
-		case "approve":
-			return node.service.approve(
-				requiredString(command.pairingId, "pairingId"),
-				requiredString(command.fingerprint, "fingerprint"),
-			);
-		case "acl": {
-			if (typeof command.message !== "boolean") throw new Error("Missing message ACL");
-			await node.service.setPeerAcl(requiredString(command.machineUuid, "machineUuid"), {
-				message: command.message,
+		case "accept":
+			// The harness operator lets the other machine message this one's agents.
+			await node.service.acceptPair(requiredString(command.pairingId, "pairingId"), {
+				message: true,
+				revive: false,
 			});
-			return node.service.getRoster();
-		}
+			return node.service.listPending();
 		case "send":
 			return node.service.sendMessage(
 				requiredString(command.machineUuid, "machineUuid"),
@@ -377,16 +371,21 @@ async function runController(
 		const remotePairingEndpoint = requiredString(ready.pairingEndpoint, "remote pairingEndpoint");
 		await callRemote({ op: "window" });
 		const pending = await local.service.requestPair(remotePairingEndpoint);
-		const remotePending = (await callRemote({ op: "pending" })) as PendingApproval[];
+		const remotePending = (await callRemote({ op: "pending" })) as PendingPairing[];
 		const responderPending = remotePending.find(item => item.pairingId === pending.pairingId);
-		if (!responderPending || responderPending.fingerprint !== pending.fingerprint) {
-			throw new Error("Live fingerprint mismatch");
+		if (!responderPending || responderPending.code !== pending.code) {
+			throw new Error("Live pairing code mismatch");
 		}
-		await local.service.approve(pending.pairingId, pending.fingerprint);
-		await callRemote({ op: "approve", pairingId: pending.pairingId, fingerprint: pending.fingerprint });
-		await local.service.confirmPair(pending.pairingId);
-		await local.service.setPeerAcl(remoteMachineUuid, { message: true });
-		await callRemote({ op: "acl", machineUuid: local.identity.machineUuid, message: true });
+		await callRemote({ op: "accept", pairingId: pending.pairingId });
+		await local.service.acceptPair(pending.pairingId, { message: true, revive: false });
+		const pairDeadline = Date.now() + 30_000;
+		for (;;) {
+			const outcome = local.service.pairingOutcome(pending.pairingId);
+			if (outcome.state === "active") break;
+			if (outcome.state !== "pending") throw new Error(`Live pairing ended as ${JSON.stringify(outcome)}`);
+			if (Date.now() >= pairDeadline) throw new Error("Timed out waiting for the live pairing to activate");
+			await Bun.sleep(100);
+		}
 		if (llm) {
 			if (!local.broker) throw new Error("Local model broker is missing");
 			const opening = await local.broker.generate(prompt.render(liveOpeningPrompt, { tag }));

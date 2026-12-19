@@ -310,24 +310,39 @@ export function validateIdentity(material: IdentityMaterial): void {
 	}
 }
 
+/**
+ * `Bun.secrets` reports a macOS Keychain that is locked or may not show its
+ * password prompt, which is what an SSH session gets, as errSecInteractionNotAllowed
+ * or errSecInteractionRequired; every other vault failure keeps its own text.
+ */
+function vaultError(error: unknown, message: string): Error {
+	const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
+	if (code === "ERR_SECRETS_INTERACTION_NOT_ALLOWED" || code === "ERR_SECRETS_INTERACTION_REQUIRED") {
+		return new Error(
+			"The macOS Keychain is locked or cannot ask for its password in this session (as over SSH). Unlock it with `security unlock-keychain`, or start federation with `--identity-file <path>` to keep the machine identity in a private file.",
+			{ cause: error },
+		);
+	}
+	return new Error(`${message} (${String(error)})`, { cause: error });
+}
+
 async function readVault(entry: { service: string; name: string }): Promise<string | null> {
 	try {
 		return await Bun.secrets.get(entry);
 	} catch (error) {
-		throw new Error(
-			`OS credential vault is unavailable; use an explicit identityFile for isolated runs (${String(error)})`,
-		);
+		throw vaultError(error, "OS credential vault is unavailable; use an explicit identityFile for isolated runs");
 	}
 }
 
 async function writeVault(entry: { service: string; name: string }, value: string): Promise<void> {
+	let stored: string | null;
 	try {
 		await Bun.secrets.set({ ...entry, value });
-		const stored = await Bun.secrets.get(entry);
-		if (stored !== value) throw new Error("OS credential vault did not return the stored identity");
+		stored = await Bun.secrets.get(entry);
 	} catch (error) {
-		throw new Error(`Could not store federation identity in the OS credential vault (${String(error)})`);
+		throw vaultError(error, "Could not store federation identity in the OS credential vault");
 	}
+	if (stored !== value) throw new Error("OS credential vault did not return the stored federation identity");
 }
 
 /** Derive a deterministic vault entry name scoped to one state directory so parallel installs do not collide. */

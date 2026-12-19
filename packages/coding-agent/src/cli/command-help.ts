@@ -98,7 +98,7 @@ export const gitHelp = {
 
 export const federationHelp = {
 	description:
-		"Manage cross-machine OMP federation: start/stop listener, discover LAN/Tailnet/WAN peers, pair machines with fingerprint verification, stream remote reads, revive parked agents, and run a zero-knowledge WAN relay",
+		"Manage cross-machine OMP federation: start/stop listener, discover LAN/Tailnet/WAN peers, pair machines by comparing a six-digit code, stream remote reads, revive parked agents, and run a zero-knowledge WAN relay",
 } satisfies CommandMetadata;
 
 export const findHelp = {

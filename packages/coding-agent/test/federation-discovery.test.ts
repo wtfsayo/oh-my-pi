@@ -28,6 +28,7 @@ import {
 	type EndpointUpdate,
 } from "../src/irc/federation/protocol";
 import { FederationService, type IncomingAgentMessage } from "../src/irc/federation/service";
+import { pairNodes } from "./helpers/federation-test-helpers";
 
 const tempDirs: string[] = [];
 const services: FederationService[] = [];
@@ -67,17 +68,6 @@ async function createNode(
 	await service.start();
 	services.push(service);
 	return { service, identity };
-}
-
-async function pairNodes(initiator: FederationService, responder: FederationService): Promise<void> {
-	responder.openPairingWindow();
-	const initPending = await initiator.requestPair(responder.pairingEndpoint);
-	const respPending = responder.listPending().find(item => item.pairingId === initPending.pairingId);
-	if (!respPending) throw new Error("Responder missing pending pairing");
-	expect(respPending.fingerprint).toBe(initPending.fingerprint);
-	await responder.approve(respPending.pairingId, respPending.fingerprint);
-	await initiator.approve(initPending.pairingId, initPending.fingerprint);
-	await initiator.confirmPair(initPending.pairingId);
 }
 
 afterEach(async () => {
@@ -272,7 +262,7 @@ describe("Signed Endpoint Mobility", () => {
 		const nodeA1 = await createNode("Alpha Box", dirA, { received: receivedOnA });
 		const nodeB = await createNode("Beta Box", dirB);
 
-		await pairNodes(nodeA1.service, nodeB.service);
+		await pairNodes(nodeA1, nodeB, { waitForPresence: false });
 		await nodeA1.service.setPeerAcl(nodeB.identity.machineUuid, { message: true });
 		await nodeB.service.setPeerAcl(nodeA1.identity.machineUuid, { message: true });
 
@@ -358,7 +348,7 @@ describe("Signed Endpoint Mobility", () => {
 		const nodeB = await createNode("Beta Pull", dirB);
 		const impostor = await createNode("Impostor", dirImpostor);
 
-		await pairNodes(nodeA1.service, nodeB.service);
+		await pairNodes(nodeA1, nodeB, { waitForPresence: false });
 		await nodeA1.service.setPeerAcl(nodeB.identity.machineUuid, { message: true });
 		await nodeB.service.setPeerAcl(nodeA1.identity.machineUuid, { message: true });
 

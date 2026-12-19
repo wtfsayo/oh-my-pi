@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 
 export const FEDERATION_PROTOCOL = "omp-federation/1" as const;
 export const MAX_PAIRING_FRAME_BYTES = 64 * 1024;
@@ -21,6 +21,9 @@ export const DOMAINS = {
 	initiator: "omp-federation/1:pair-initiator\0",
 	transport: "omp-federation/1:pair-transport\0",
 	commit: "omp-federation/1:pair-commit\0",
+	nonceCommit: "omp-federation/1:pair-nonce-commit\0",
+	pairingCode: "omp-federation/1:pair-code\0",
+	pairCancel: "omp-federation/1:pair-cancel\0",
 	presence: "omp-federation/1:presence\0",
 	message: "omp-federation/1:message\0",
 	messageReceipt: "omp-federation/1:message-receipt\0",
@@ -33,6 +36,31 @@ export const DOMAINS = {
 	relayRegister: "omp-federation/1:relay-register\0",
 	relayBind: "omp-federation/1:relay-bind\0",
 } as const;
+
+/** Stable `pair_error` codes a peer or front end branches on; never matched by message text. */
+export const PAIR_ERROR = {
+	/** The responder's pairing window is not open. */
+	closed: "pairing_closed",
+	/** The responder's operator has not answered yet. */
+	approvalRequired: "approval_required",
+	/** The other operator said no or cancelled. */
+	rejected: "pair_rejected",
+	/** The peer speaks the pre-commitment pairing handshake. */
+	version: "pairing_version",
+} as const;
+
+export const PAIRING_VERSION_MESSAGE = "Peer uses an older pairing protocol; update omp on both machines";
+
+/** An error whose `code` reaches the peer unchanged in `pair_error`, or that carries the code a peer sent. */
+export class PairingError extends Error {
+	readonly code: string;
+
+	constructor(code: string, message: string) {
+		super(message);
+		this.name = "PairingError";
+		this.code = code;
+	}
+}
 
 export type Capability = "presence" | "message" | "revive";
 
@@ -61,22 +89,47 @@ export interface PairTranscript {
 	responder: PairIdentity;
 }
 
+/**
+ * Frame 1 of the pairing handshake. The initiator commits to its nonce here and
+ * reveals it only after the responder's nonce arrives, so neither side can steer
+ * the six-digit code by choosing its nonce last.
+ */
 export interface PairStart {
 	kind: "pair_start";
 	pairingId: string;
-	initiatorNonce: string;
+	initiatorCommitment: string;
 	initiator: PairIdentity;
 }
 
+/** Frame 2: the responder's nonce, sent before it learns the initiator's. */
 export interface PairResponse {
 	kind: "pair_response";
 	pairingId: string;
-	initiatorNonce: string;
 	responderNonce: string;
-	initiator: PairIdentity;
 	responder: PairIdentity;
+}
+
+/** Frame 3: the initiator's nonce, checked against its commitment. */
+export interface PairReveal {
+	kind: "pair_reveal";
+	pairingId: string;
+	initiatorNonce: string;
+}
+
+/** Frame 4: the responder's signature over the complete transcript. */
+export interface PairRevealAck {
+	kind: "pair_reveal_ack";
+	pairingId: string;
 	transcriptHash: string;
 	responderSignature: string;
+}
+
+/** The initiator's operator said no; the responder drops its pending record. */
+export interface PairCancel {
+	kind: "pair_cancel";
+	pairingId: string;
+	transcriptHash: string;
+	initiatorSignature: string;
 }
 
 export interface PairConfirm {
@@ -260,6 +313,9 @@ export interface AgentReviveReceipt {
 export type PairMessage =
 	| PairStart
 	| PairResponse
+	| PairReveal
+	| PairRevealAck
+	| PairCancel
 	| PairConfirm
 	| PairConfirmAck
 	| PairTransportChallenge
@@ -543,34 +599,50 @@ export function parsePairMessage(value: unknown): PairMessage {
 	if (!isRecord(value) || typeof value.kind !== "string") throw new Error("Invalid pairing frame");
 	switch (value.kind) {
 		case "pair_start": {
-			expectKeys(value, ["kind", "pairingId", "initiatorNonce", "initiator"]);
+			if (Object.hasOwn(value, "initiatorNonce") && !Object.hasOwn(value, "initiatorCommitment")) {
+				throw new PairingError(PAIR_ERROR.version, PAIRING_VERSION_MESSAGE);
+			}
+			expectKeys(value, ["kind", "pairingId", "initiatorCommitment", "initiator"]);
 			return {
 				kind: "pair_start",
 				pairingId: expectBase64Url(value.pairingId, "pairingId", 16),
-				initiatorNonce: expectBase64Url(value.initiatorNonce, "initiatorNonce", 16),
+				initiatorCommitment: expectBase64Url(value.initiatorCommitment, "initiatorCommitment", 32),
 				initiator: parsePairIdentity(value.initiator),
 			};
 		}
 		case "pair_response": {
-			expectKeys(value, [
-				"kind",
-				"pairingId",
-				"initiatorNonce",
-				"responderNonce",
-				"initiator",
-				"responder",
-				"transcriptHash",
-				"responderSignature",
-			]);
+			expectKeys(value, ["kind", "pairingId", "responderNonce", "responder"]);
 			return {
 				kind: "pair_response",
 				pairingId: expectBase64Url(value.pairingId, "pairingId", 16),
-				initiatorNonce: expectBase64Url(value.initiatorNonce, "initiatorNonce", 16),
 				responderNonce: expectBase64Url(value.responderNonce, "responderNonce", 16),
-				initiator: parsePairIdentity(value.initiator),
 				responder: parsePairIdentity(value.responder),
+			};
+		}
+		case "pair_reveal": {
+			expectKeys(value, ["kind", "pairingId", "initiatorNonce"]);
+			return {
+				kind: "pair_reveal",
+				pairingId: expectBase64Url(value.pairingId, "pairingId", 16),
+				initiatorNonce: expectBase64Url(value.initiatorNonce, "initiatorNonce", 16),
+			};
+		}
+		case "pair_reveal_ack": {
+			expectKeys(value, ["kind", "pairingId", "transcriptHash", "responderSignature"]);
+			return {
+				kind: "pair_reveal_ack",
+				pairingId: expectBase64Url(value.pairingId, "pairingId", 16),
 				transcriptHash: expectBase64Url(value.transcriptHash, "transcriptHash", 32),
 				responderSignature: expectBase64Url(value.responderSignature, "responderSignature", 64),
+			};
+		}
+		case "pair_cancel": {
+			expectKeys(value, ["kind", "pairingId", "transcriptHash", "initiatorSignature"]);
+			return {
+				kind: "pair_cancel",
+				pairingId: expectBase64Url(value.pairingId, "pairingId", 16),
+				transcriptHash: expectBase64Url(value.transcriptHash, "transcriptHash", 32),
+				initiatorSignature: expectBase64Url(value.initiatorSignature, "initiatorSignature", 64),
 			};
 		}
 		case "pair_confirm": {
@@ -1106,4 +1178,18 @@ export function fingerprintsEqual(left: string, right: string): boolean {
 	const a = decodeFingerprint(left);
 	const b = decodeFingerprint(right);
 	return timingSafeEqual(a, b);
+}
+
+/** SHA-256 of the initiator's nonce bound to the pairing ID and the initiator identity. */
+export function pairNonceCommitment(pairingId: string, initiatorNonce: string, initiator: PairIdentity): string {
+	return createHash("sha256")
+		.update(DOMAINS.nonceCommit)
+		.update(canonicalJson({ pairingId, initiatorNonce, initiator }))
+		.digest("base64url");
+}
+
+/** The six digits both operators compare: SHA-256 over a code domain and the transcript hash, mod 10^6. */
+export function pairingCode(transcriptHash: string): string {
+	const digest = createHash("sha256").update(DOMAINS.pairingCode).update(decodeFingerprint(transcriptHash)).digest();
+	return String(digest.readUInt32BE(0) % 1_000_000).padStart(6, "0");
 }

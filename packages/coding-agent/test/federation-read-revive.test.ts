@@ -13,6 +13,7 @@ import type { MeshDown, MeshUp } from "../src/irc/mesh-protocol";
 import { AgentLifecycleManager } from "../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import type { AgentSessionHandle } from "../src/session/agent-session-handle";
+import { pairDaemons, pairNodes } from "./helpers/federation-test-helpers";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -91,11 +92,7 @@ async function makePairedServices(options?: {
 		() => b.stop(),
 	);
 
-	b.openPairingWindow();
-	const pending = await a.requestPair(b.pairingEndpoint);
-	await a.approve(pending.pairingId, pending.fingerprint);
-	await b.approve(pending.pairingId, pending.fingerprint);
-	await a.confirmPair(pending.pairingId);
+	await pairNodes({ service: a }, { service: b }, { waitForPresence: false });
 	return { a, b };
 }
 
@@ -329,8 +326,17 @@ describe("daemon RoomUnit <-> FederationDaemonModule bridge for read and revive"
 		const bridgeB = new AgentsRoomBridge();
 		const roomA = new RoomUnit(bridgeA);
 		const roomB = new RoomUnit(bridgeB);
-		const modA = new FederationDaemonModule({ bridge: bridgeA, providersFactory: () => [] });
-		const modB = new FederationDaemonModule({ bridge: bridgeB, providersFactory: () => [] });
+		const modA = new FederationDaemonModule({
+			bridge: bridgeA,
+			providersFactory: () => [],
+			pairing: { searchIntervalMs: 100, initialDelayMs: () => 0 },
+		});
+		// B never initiates within the test, so A's request is the only pairing.
+		const modB = new FederationDaemonModule({
+			bridge: bridgeB,
+			providersFactory: () => [],
+			pairing: { searchIntervalMs: 100, initialDelayMs: () => 60_000 },
+		});
 		const makeCtx = (stateDir: string): ModuleContext => ({
 			stateDir,
 			spawn() {
@@ -385,50 +391,17 @@ describe("daemon RoomUnit <-> FederationDaemonModule bridge for read and revive"
 			fakeClient,
 			undefined,
 		)) as { local: { pairingEndpoint: string; machineUuid: string } };
-
-		await modB.call(ctxB, "window", {}, fakeClient, undefined);
-		const pending = (await modA.call(
-			ctxA,
-			"pair",
-			{ target: statusB.local.pairingEndpoint },
-			fakeClient,
-			undefined,
-		)) as {
-			pairingId: string;
-			fingerprint: string;
-		};
-		await modA.call(
-			ctxA,
-			"approve",
-			{ pairingId: pending.pairingId, fingerprint: pending.fingerprint },
-			fakeClient,
-			undefined,
-		);
-		await modB.call(
-			ctxB,
-			"approve",
-			{ pairingId: pending.pairingId, fingerprint: pending.fingerprint },
-			fakeClient,
-			undefined,
-		);
-		await modA.call(ctxA, "confirm", { pairingId: pending.pairingId }, fakeClient, undefined);
-
 		const statusA = (await modA.call(ctxA, "status", {}, fakeClient, undefined)) as {
-			local: { machineUuid: string };
+			local: { pairingEndpoint: string; machineUuid: string };
 		};
-		await modA.call(
-			ctxA,
-			"acl",
-			{ peer: statusB.local.machineUuid, message: true, revive: true },
-			fakeClient,
-			undefined,
-		);
-		await modB.call(
-			ctxB,
-			"acl",
-			{ peer: statusA.local.machineUuid, message: true, revive: true },
-			fakeClient,
-			undefined,
+
+		// Each operator grants message and revive while answering the pairing questions.
+		const fullAccess = { message: true, revive: true };
+		await pairDaemons(
+			{ fed: modA, ctx: ctxA },
+			{ fed: modB, ctx: ctxB },
+			{ a: statusA.local.pairingEndpoint, b: statusB.local.pairingEndpoint },
+			{ a: fullAccess, b: fullAccess },
 		);
 
 		// Attach simulated instance 2001 on Node B answering read_local and revive_local.

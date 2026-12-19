@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -20,7 +20,10 @@ import {
 	type PairIdentity,
 	type PairTranscript,
 } from "../src/irc/federation/protocol";
-import { MAX_SEEN_PAIRING_IDS, PeerStore } from "../src/irc/federation/store";
+import { writeJsonAtomic } from "../src/irc/federation/persistence";
+import { MAX_SEEN_PAIRING_IDS, PeerStore, type ActivePeer } from "../src/irc/federation/store";
+
+const NO_ACCESS = { message: false, revive: false };
 
 const temporaryDirectories: string[] = [];
 
@@ -171,6 +174,41 @@ describe("federation identity", () => {
 		expect(await modeOf(root)).toBe(0o755);
 	});
 
+	it("names the --identity-file flag when the macOS Keychain is locked, and keeps other vault errors", async () => {
+		const directory = await temporaryDirectory();
+		const options = {
+			stateDir: directory,
+			listenEndpoint: "127.0.0.1:0",
+			displayName: "locked",
+			vaultService: "omp-federation-test-never-real",
+			vaultName: "locked-vault",
+		};
+		const vaultFailure = (code: string): Error =>
+			Object.assign(new Error("User interaction is not allowed. (code: -25308)"), { code });
+		const get = spyOn(Bun.secrets, "get");
+		try {
+			for (const code of ["ERR_SECRETS_INTERACTION_NOT_ALLOWED", "ERR_SECRETS_INTERACTION_REQUIRED"]) {
+				get.mockImplementation(async () => {
+					throw vaultFailure(code);
+				});
+				const error = await loadOrCreateIdentity(options).catch((caught: unknown) => caught);
+				expect(error).toBeInstanceOf(Error);
+				expect((error as Error).message).toContain("Keychain is locked");
+				expect((error as Error).message).toContain("--identity-file <path>");
+			}
+			get.mockImplementation(async () => {
+				throw vaultFailure("ERR_SECRETS_PLATFORM_ERROR");
+			});
+			const other = await loadOrCreateIdentity(options).catch((caught: unknown) => caught);
+			expect((other as Error).message).toStartWith("OS credential vault is unavailable");
+			expect((other as Error).message).not.toContain("--identity-file");
+		} finally {
+			get.mockRestore();
+		}
+		// No identity was written to a file as a fallback.
+		expect(await fs.readdir(path.join(directory, "federation"))).not.toContain("identity.json");
+	});
+
 	it("refuses to replace an identity file that is a symlink", async () => {
 		const root = await temporaryDirectory();
 		const identity = await makeIdentity(root, "one");
@@ -190,18 +228,18 @@ describe("federation identity", () => {
 });
 
 describe("federation peer store", () => {
-	it("persists approval and active peers but resets transient transport state", async () => {
+	it("persists the local answer and active peers but resets transient transport state", async () => {
 		const directory = await temporaryDirectory();
 		const identity = await makeIdentity(directory, "one");
 		const transcript = transcriptFor(identity);
 		const store = await PeerStore.open(directory);
-		const pending = await store.createPending({
+		const { pending } = await store.createPending({
 			pairingId: transcript.pairingId,
 			transcript,
 			transcriptHash: randomBase64Url(32),
 			role: "initiator",
 		});
-		await store.approvePending(pending.pairingId, randomBase64Url(32));
+		await store.acceptPending(pending.pairingId, { message: true, revive: false });
 		await store.updatePending(pending.pairingId, current => ({
 			...current,
 			transportVerified: true,
@@ -209,13 +247,13 @@ describe("federation peer store", () => {
 		}));
 		const reopened = await PeerStore.open(directory);
 		const restored = reopened.getPending(pending.pairingId);
-		expect(restored?.approved).toBeTrue();
+		expect(restored?.accepted).toEqual({ message: true, revive: false });
 		expect(restored?.transportVerified).toBeFalse();
 		expect(restored?.commitReceived).toBeFalse();
 		await reopened.activate({ pending: restored!, identity: transcript.responder });
 		expect((await PeerStore.open(directory)).getActive(transcript.responder.machineUuid)?.acl).toEqual({
 			presence: true,
-			message: false,
+			message: true,
 			revive: false,
 		});
 		const stateMode = (await fs.stat(path.join(directory, "federation", "state.json"))).mode & 0o777;
@@ -229,12 +267,13 @@ describe("federation peer store", () => {
 		const other = publicIdentity(await makeIdentity(await temporaryDirectory(), "other"));
 		const store = await PeerStore.open(directory);
 		const first = pairTranscript(local, peer);
-		const firstPending = await store.createPending({
+		const { pending: firstCreated } = await store.createPending({
 			pairingId: first.pairingId,
 			transcript: first,
 			transcriptHash: randomBase64Url(32),
 			role: "initiator",
 		});
+		const firstPending = await store.acceptPending(firstCreated.pairingId, NO_ACCESS);
 		const active = await store.activate({ pending: firstPending, identity: peer });
 		expect(active.pairingId).toBe(first.pairingId);
 		const reopened = await PeerStore.open(directory);
@@ -247,14 +286,15 @@ describe("federation peer store", () => {
 		const spoofed: PairIdentity = { ...other, machineUuid: peer.machineUuid };
 		const reused: PairIdentity = { ...peer, machineUuid: other.machineUuid };
 		const reusedEnvelope: PairIdentity = { ...other, envelopePublicKey: peer.envelopePublicKey };
-		const createFor = (remote: PairIdentity, role: "initiator" | "responder") => {
+		const createFor = async (remote: PairIdentity, role: "initiator" | "responder") => {
 			const transcript = role === "initiator" ? pairTranscript(local, remote) : pairTranscript(remote, local);
-			return reopened.createPending({
+			const { pending } = await reopened.createPending({
 				pairingId: transcript.pairingId,
 				transcript,
 				transcriptHash: randomBase64Url(32),
 				role,
 			});
+			return reopened.acceptPending(pending.pairingId, NO_ACCESS);
 		};
 		await expect(createFor(spoofed, "initiator")).rejects.toThrow(
 			"Peer machine UUID is already paired with different keys",
@@ -279,7 +319,7 @@ describe("federation peer store", () => {
 		);
 		expect(reopened.getActive(peer.machineUuid)?.identity).toEqual(peer);
 
-		// Re-pairing with the same keys is allowed and starts from default grants.
+		// Re-pairing with the same keys is allowed and takes only the grants answered for it.
 		await reopened.setAcl(peer.machineUuid, { message: true });
 		const repairPending = await createFor({ ...peer, listenEndpoint: "127.0.0.1:4100" }, "initiator");
 		const repaired = await reopened.activate({
@@ -291,6 +331,105 @@ describe("federation peer store", () => {
 		expect(repaired.acl).toEqual({ presence: true, message: false, revive: false });
 		expect(reopened.listActive()).toHaveLength(1);
 		expect(reopened.getActiveByPairing(first.pairingId, firstPending.transcriptHash)).toBeUndefined();
+	});
+
+	it("refuses to activate a pending the local operator has not accepted", async () => {
+		const directory = await temporaryDirectory();
+		const identity = await makeIdentity(directory, "one");
+		const transcript = transcriptFor(identity);
+		const store = await PeerStore.open(directory);
+		const { pending } = await store.createPending({
+			pairingId: transcript.pairingId,
+			transcript,
+			transcriptHash: randomBase64Url(32),
+			role: "initiator",
+		});
+		await expect(store.activate({ pending, identity: transcript.responder })).rejects.toThrow(
+			"Pairing has not been accepted locally",
+		);
+		expect(store.listActive()).toEqual([]);
+		expect(store.getPending(pending.pairingId)?.pairingId).toBe(pending.pairingId);
+	});
+
+	it("keeps one pending per peer: the initiator sorting first wins, and the newer wins from one initiator", async () => {
+		const directory = await temporaryDirectory();
+		const local = publicIdentity(await makeIdentity(directory, "local"));
+		const peer = publicIdentity(await makeIdentity(await temporaryDirectory(), "peer"));
+		const store = await PeerStore.open(directory);
+		const create = async (initiator: PairIdentity, responder: PairIdentity) => {
+			const transcript = pairTranscript(initiator, responder);
+			return store.createPending({
+				pairingId: transcript.pairingId,
+				transcript,
+				transcriptHash: randomBase64Url(32),
+				role: initiator === local ? "initiator" : "responder",
+			});
+		};
+		const [first, second] = [local, peer].sort((left, right) => (left.machineUuid < right.machineUuid ? -1 : 1));
+		const firstInitiated = await create(first, first === local ? peer : local);
+		const secondInitiated = await create(second, second === local ? peer : local);
+		// The pairing initiated by the machine whose UUID sorts first survives, whichever arrived first.
+		expect(secondInitiated.superseded).toEqual([
+			{ pairingId: secondInitiated.pending.pairingId, by: firstInitiated.pending.pairingId },
+		]);
+		expect(store.listPending().map(item => item.pairingId)).toEqual([firstInitiated.pending.pairingId]);
+		const again = await create(first, first === local ? peer : local);
+		expect(again.superseded).toEqual([{ pairingId: firstInitiated.pending.pairingId, by: again.pending.pairingId }]);
+		expect(store.listPending().map(item => item.pairingId)).toEqual([again.pending.pairingId]);
+	});
+
+	it("loads a state file written by the previous build: active peers intact, old-shape pending dropped", async () => {
+		const directory = await temporaryDirectory();
+		const local = publicIdentity(await makeIdentity(directory, "local"));
+		const peer = publicIdentity(await makeIdentity(await temporaryDirectory(), "peer"));
+		const now = Date.now();
+		const active: ActivePeer = {
+			machineUuid: peer.machineUuid,
+			identity: peer,
+			transcriptHash: randomBase64Url(32),
+			pairingId: randomBase64Url(16),
+			pairedAt: now - 60_000,
+			acl: { presence: true, message: true, revive: false },
+			lastSeenAt: now - 1_000,
+			endpointSeq: 3,
+		};
+		const oldPending = pairTranscript(local, { ...peer, machineUuid: randomBase64Url(16), displayName: "other" });
+		await writeJsonAtomic(path.join(directory, "federation", "state.json"), {
+			version: 1,
+			pending: [
+				{
+					pairingId: oldPending.pairingId,
+					transcript: oldPending,
+					transcriptHash: randomBase64Url(32),
+					role: "initiator",
+					createdAt: now,
+					expiresAt: now + PENDING_TTL_MS,
+					approved: false,
+					transportVerified: false,
+					commitReceived: false,
+					localConfirmSent: false,
+					remoteConfirmReceived: false,
+				},
+			],
+			active: [active],
+			replay: { [peer.machineUuid]: { bootstrapEpoch: now - 5_000, presenceSeq: 7 } },
+			seenPairingIds: { [oldPending.pairingId]: now + PENDING_TTL_MS },
+			seenMessages: {},
+			bootstrapEpoch: now - 5_000,
+			endpointSeq: 2,
+		});
+		const store = await PeerStore.open(directory);
+		expect(store.listActive()).toEqual([active]);
+		expect(store.resolveActive("peer")?.machineUuid).toBe(peer.machineUuid);
+		expect(store.listPending()).toEqual([]);
+		expect(store.getPending(oldPending.pairingId)).toBeUndefined();
+		// The active peer keeps its replay floor and its pairing binding.
+		expect(await store.recordPresence(peer.machineUuid, now - 5_000, 7)).toBeFalse();
+		expect(store.getActiveByPairing(active.pairingId!, active.transcriptHash)?.machineUuid).toBe(peer.machineUuid);
+		const persisted = JSON.parse(await fs.readFile(path.join(directory, "federation", "state.json"), "utf8")) as {
+			pending: unknown[];
+		};
+		expect(persisted.pending).toEqual([]);
 	});
 
 	it("rejects presence replay across reopen", async () => {

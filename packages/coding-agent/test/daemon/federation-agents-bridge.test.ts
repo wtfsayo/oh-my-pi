@@ -8,7 +8,6 @@ import { createFederationModule, type FederationDaemonModule } from "../../src/d
 import { Settings } from "../../src/config/settings";
 import { AgentProtocolHandler } from "../../src/internal-urls/agent-protocol";
 import { parseInternalUrl } from "../../src/internal-urls/parse";
-import type { PendingApproval } from "../../src/irc/federation/service";
 import {
 	formatPeerAddress,
 	lineReader,
@@ -16,6 +15,7 @@ import {
 	type MeshDown,
 	type MeshUp,
 } from "../../src/irc/mesh-protocol";
+import { pairDaemons } from "../helpers/federation-test-helpers";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void>> = [];
@@ -120,7 +120,10 @@ function attachFakeInstance(room: RoomUnit, pid: number): FakeInstance {
 	};
 }
 
-async function createDaemonNode(name: string): Promise<{
+async function createDaemonNode(
+	name: string,
+	initialDelayMs: number,
+): Promise<{
 	bridge: AgentsRoomBridge;
 	room: RoomUnit;
 	fed: FederationDaemonModule;
@@ -129,7 +132,11 @@ async function createDaemonNode(name: string): Promise<{
 	const stateDir = await makeTempDir(`omp-daemon-fed-${name}-`);
 	const bridge = new AgentsRoomBridge();
 	const room = new RoomUnit(bridge);
-	const fed = createFederationModule({ bridge, providersFactory: () => [] });
+	const fed = createFederationModule({
+		bridge,
+		providersFactory: () => [],
+		pairing: { searchIntervalMs: 100, initialDelayMs: () => initialDelayMs },
+	});
 	const ctx = makeContext(stateDir);
 	await fed.init(ctx);
 	cleanups.push(async () => {
@@ -168,10 +175,11 @@ describe("Cross-machine PeerAddress parsing", () => {
 
 describe("Daemon agents <-> federation bridge", () => {
 	it("bridges presence into remote_roster and routes bidirectional messages across machines", async () => {
-		const nodeA = await createDaemonNode("macbook");
-		const nodeB = await createDaemonNode("studio");
+		const nodeA = await createDaemonNode("macbook", 0);
+		// The studio never initiates within the test, so the MacBook's request is the only pairing.
+		const nodeB = await createDaemonNode("studio", 60_000);
 
-		await nodeA.fed.call(
+		const statusA = (await nodeA.fed.call(
 			nodeA.ctx,
 			"start",
 			{
@@ -182,7 +190,7 @@ describe("Daemon agents <-> federation bridge", () => {
 			},
 			dummyClient,
 			undefined,
-		);
+		)) as { local: { pairingEndpoint: string } };
 		const statusB = (await nodeB.fed.call(
 			nodeB.ctx,
 			"start",
@@ -222,36 +230,8 @@ describe("Daemon agents <-> federation bridge", () => {
 			},
 		});
 
-		// Pair via daemon RPCs.
-		await nodeB.fed.call(nodeB.ctx, "window", {}, dummyClient, undefined);
-		const initPending = (await nodeA.fed.call(
-			nodeA.ctx,
-			"pair",
-			{ target: statusB.local.pairingEndpoint },
-			dummyClient,
-			undefined,
-		)) as PendingApproval;
-		const respPendingList = (await nodeB.fed.call(nodeB.ctx, "pending", {}, dummyClient, undefined)) as {
-			pending: PendingApproval[];
-		};
-		const respPending = respPendingList.pending.find(item => item.pairingId === initPending.pairingId)!;
-		expect(respPending.fingerprint).toBe(initPending.fingerprint);
-
-		await nodeB.fed.call(
-			nodeB.ctx,
-			"approve",
-			{ pairingId: respPending.pairingId, fingerprint: respPending.fingerprint },
-			dummyClient,
-			undefined,
-		);
-		await nodeA.fed.call(
-			nodeA.ctx,
-			"approve",
-			{ pairingId: initPending.pairingId, fingerprint: initPending.fingerprint },
-			dummyClient,
-			undefined,
-		);
-		await nodeA.fed.call(nodeA.ctx, "confirm", { pairingId: initPending.pairingId }, dummyClient, undefined);
+		// Pair via the daemon pairing session; both operators leave messaging off for now.
+		await pairDaemons(nodeA, nodeB, { a: statusA.local.pairingEndpoint, b: statusB.local.pairingEndpoint });
 
 		// Wait until instA's remote_roster sees Studio Mac's PID 2002 and subagent Scout!
 		const rosterMsg = await instA.waitFor("remote_roster", msg =>
