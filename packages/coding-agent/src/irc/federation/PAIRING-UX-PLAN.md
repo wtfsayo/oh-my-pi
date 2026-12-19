@@ -31,7 +31,7 @@ The first real run on 2026-12-19 (MacBook Pro and Mac Studio) took 10 commands:
 | `approve` on both, `confirm` | 3 | 22-character pairing ID and 43-character fingerprint pasted on both machines. `confirm` before `approve` printed `[Fatal Error]` |
 | `acl` on both | 2 | Nothing works until both sides run it, and nothing says so |
 
-After pairing, the first message failed with "No live omp instances" because no session was open on the other machine. The session agent had to search the binary's strings to learn the `read` syntax.
+After pairing, the first message failed with "No live omp instances" because no session was open on the other machine. The session agent searched the binary's strings to learn the CLI `read` syntax, although its prompt already lists the `agent://<pid>@<machine>` addresses.
 
 ## Rules for the new flow
 
@@ -59,7 +59,8 @@ No new TUI components. The flow is existing parts with new copy.
 | Text-only hosts | A `handle` that calls `runtime.output` and `usage(...)`. `/collab` and `/join` are TUI-only, so `/federation pair` is too; `/federation status` gets a `handle` | `slash-commands/types.ts` |
 | Talking to the daemon | `daemonClient().call(FEDERATION_MODULE_KIND, method, params)`, the call the CLI already makes | `commands/federation.ts` |
 | Terminal y/n prompts | `createInterface` from `node:readline/promises` | `cli/shell-cli.ts` |
-| Product name in output | `APP_NAME`, not a hardcoded `omp` | `builtin-collaboration.ts` uses it; `commands/federation.ts:185` does not |
+| User mistakes in the terminal | Throw `CliUsageError`, which prints without a stack trace, as `omp collab` does | `cli/usage-error.ts`, `commands/collab.ts:40` |
+| Product name in output | Literal `omp` in terminal command strings (46 of 64 command files); `APP_NAME` in slash handlers | `commands/collab.ts:30`, `builtin-collaboration.ts` |
 | Agent-facing docs | The `agent://` prompt doc | `prompts/internal-urls/agent.md` |
 
 ## Work items
@@ -84,8 +85,7 @@ No new TUI components. The flow is existing parts with new copy.
 ### Terminal front end (`commands/federation.ts`)
 
 - [ ] `omp federation pair` with readline prompts. Refuse on a non-TTY with one line: pairing needs a person at a terminal.
-- [ ] User mistakes print one line plus the next command and exit 1. No `[Fatal Error]`, no log path. Match how `omp collab` reports usage errors.
-- [ ] Use `APP_NAME` in every hint.
+- [ ] User mistakes throw `CliUsageError` with one line plus the next command. No `[Fatal Error]`, no log path.
 
 ### Slash front end (`slash-commands/builtin-collaboration.ts`)
 
@@ -97,7 +97,7 @@ No new TUI components. The flow is existing parts with new copy.
 
 ### Agent-facing docs
 
-- [ ] Document `agent://peers?remote`, `agent://<pid>@<machine>` and `agent://<pid>@<machine>/<id>` in `prompts/internal-urls/agent.md`.
+- [ ] Add the remote subagent form `agent://<pid>@<machine>/<id>` to `prompts/internal-urls/agent.md`. The file already lists `agent://peers?remote`, `agent://<pid>@<machine>` and `agent://@<machine>`.
 
 ### Verification
 
@@ -107,7 +107,7 @@ No new TUI components. The flow is existing parts with new copy.
 - [ ] Live run on MacBook Pro and Mac Studio: pair from a terminal on one and a session on the other, then a message round trip, a remote read and a remote revive.
 - [ ] Two sessions on one machine still message each other with no pairing. Passed on `de9f14ca5c` (2026-12-19): one session wrote to another's `agent://<pid>` and the message arrived. Run it again after the handshake change. `agent://peers` lists only sessions in the same project; `agent://peers?all` lists every project.
 - [ ] Review gates before the PR: `emil-ui-review`, `emil-unslop-code`, `differential-review:diff-review`, and the security review in `~/.claude/guides/security.md` for the handshake.
-- [ ] Update this folder's `README.md` and `docs/cli-reference.md`, then delete this file.
+- [ ] Update this folder's `README.md` and add a federation section to `docs/cli-reference.md`, which has none today. Then delete this file.
 
 ## Out of scope
 
