@@ -734,4 +734,235 @@ theorem inv_init {uuidI uuidR : String} (hne : uuidI ≠ uuidR) : Inv (initialSt
     intro sd t hlog
     cases sd <;> simp [initialState, GlobalState.machine] at hlog
 
+
+/-! ### Step preservation -/
+
+/-! #### `openWindow` (uses `inv_upd_master`) -/
+
+theorem inv_step_openWindow {s s' : GlobalState} {side : Side} {duration : Nat}
+    (hi : Inv s) (hstep : step? false s (.openWindow side duration) = some s') : Inv s' := by
+  simp [Step.step?, Service.openPairingWindow] at hstep
+  subst s'
+  let m' : MachineState := { (s.machine side) with windowUntil := s.clock + duration }
+  have hm'_uuid : m'.uuid = (s.machine side).uuid := rfl
+  have hm'_pendings : m'.pendings = (s.machine side).pendings := rfl
+  have hm'_actives : m'.actives = (s.machine side).actives := rfl
+  have hm'_answerLog : m'.answerLog = (s.machine side).answerLog := rfl
+  have hm'_rejectLog : m'.rejectLog = (s.machine side).rejectLog := rfl
+  have hm'_expireLog : m'.expireLog = (s.machine side).expireLog := rfl
+  have hm'_pairingIndex : m'.pairingIndex = (s.machine side).pairingIndex := rfl
+  have hm'_transportSnap : m'.transportSnap = (s.machine side).transportSnap := rfl
+  apply inv_upd_master (s := s) (s' := s.updateMachine side m') (side := side) (m' := m')
+    (NET := s.net) (UP := s.usedPids) (UN := s.usedNonces)
+  · cases side <;> rfl
+  · exact ⟨hm'_uuid, hm'_pendings, hm'_actives, hm'_answerLog, hm'_rejectLog, hm'_expireLog, hm'_pairingIndex, hm'_transportSnap⟩
+  · have hn := netFields_of_inv hi
+    have hnet : (s.updateMachine side m').net = s.net := by cases side <;> rfl
+    have hIuuid : (s.updateMachine side m').I.uuid = s.I.uuid := by
+      cases side <;> simp [GlobalState.updateMachine, GlobalState.machine, m']
+    have hRuuid : (s.updateMachine side m').R.uuid = s.R.uuid := by
+      cases side <;> simp [GlobalState.updateMachine, GlobalState.machine, m']
+    have hIlog : (s.updateMachine side m').I.answerLog = s.I.answerLog := by
+      cases side <;> simp [GlobalState.updateMachine, GlobalState.machine, m']
+    have hRlog : (s.updateMachine side m').R.answerLog = s.R.answerLog := by
+      cases side <;> simp [GlobalState.updateMachine, GlobalState.machine, m']
+    exact netFields_same hIuuid hRuuid hIlog hRlog hnet hn
+  · exact hi
+
+
+/-! #### `requestPair` (direct field-by-field proof) -/
+
+theorem inv_step_requestPair {s s' : GlobalState} {side : Side} {pairingId initiatorNonce : String}
+    (hi : Inv s) (hstep : step? false s (.requestPair side pairingId initiatorNonce) = some s') : Inv s' := by
+  simp [Step.step?] at hstep
+  delta Service.requestPair at hstep
+  split at hstep
+  · simp at hstep
+  · split at hstep
+    · simp at hstep
+    · injection hstep with hstep
+      rw [← hstep]
+      simp [Service.send, GlobalState.updateMachine, GlobalState.machine, GlobalState.peerUuidOf, Side.peer]
+      cases side
+      · simp [GlobalState.updateMachine, GlobalState.machine, Side.peer]
+        let env : Envelope := { src := s.I.uuid, dst := s.R.uuid, msg := .start pairingId initiatorNonce s.I.uuid }
+        refine {
+          uuidNe := by simpa using hi.uuidNe
+          netUuids := by
+            intro e he; simp at he; rcases he with (he | he)
+            · simpa using hi.netUuids e he
+            · subst e; exact ⟨by simp [env, GlobalState.machine], by simp [env, GlobalState.machine, GlobalState.peerUuidOf, Side.peer], by
+                simp [env, GlobalState.machine, GlobalState.peerUuidOf, Side.peer, hi.uuidNe, Ne.symm hi.uuidNe]⟩
+          msgConsistent := by
+            intro e he; simp at he; rcases he with (he | he)
+            · simpa using hi.msgConsistent e he
+            · subst e; simp [env, MsgConsistent]
+          tReqDst := by
+            intro e he pid t ht; simp at he; rcases he with (he | he)
+            · simpa using hi.tReqDst e he pid t ht
+            · subst e; simp [env] at ht
+          tCommitDst := by
+            intro e he pid t ht; simp at he; rcases he with (he | he)
+            · simpa using hi.tCommitDst e he pid t ht
+            · subst e; simp [env] at ht
+          pendPidDistinct := by
+            intro sd; cases sd
+            · simpa [GlobalState.machine] using hi.pendPidDistinct .I
+            · simpa [GlobalState.machine] using hi.pendPidDistinct .R
+          activePeerDistinct := by
+            intro sd; cases sd
+            · simpa [GlobalState.machine] using hi.activePeerDistinct .I
+            · simpa [GlobalState.machine] using hi.activePeerDistinct .R
+          activeNoPending := by
+            intro sd a ha p hp; cases sd
+            · simpa [GlobalState.machine] using hi.activeNoPending .I a ha p hp
+            · simpa [GlobalState.machine] using hi.activeNoPending .R a ha p hp
+          pendingInIndex := by
+            intro sd p hp; cases sd
+            · simpa [GlobalState.machine, inIndex] using hi.pendingInIndex .I p hp
+            · simpa [GlobalState.machine, inIndex] using hi.pendingInIndex .R p hp
+          activeInIndex := by
+            intro sd a ha; cases sd
+            · simpa [GlobalState.machine, inIndex] using hi.activeInIndex .I a ha
+            · simpa [GlobalState.machine, inIndex] using hi.activeInIndex .R a ha
+          logInIndex := by
+            intro sd; cases sd
+            · simpa [GlobalState.machine, inIndex] using hi.logInIndex .I
+            · simpa [GlobalState.machine, inIndex] using hi.logInIndex .R
+          roleUuid := by
+            intro sd p hp; cases sd
+            · simpa [GlobalState.machine, GlobalState.uuidOf, RoleUuid, Side.peer] using hi.roleUuid .I p hp
+            · simpa [GlobalState.machine, GlobalState.uuidOf, RoleUuid, Side.peer] using hi.roleUuid .R p hp
+          acceptedLatest := by
+            intro sd p hp g hacc; cases sd
+            · simpa [GlobalState.machine, lastAnswer] using hi.acceptedLatest .I p hp g hacc
+            · simpa [GlobalState.machine, lastAnswer] using hi.acceptedLatest .R p hp g hacc
+          respConfirmAnswered := by
+            intro sd p hp hrole hrcr; cases sd
+            · simpa [GlobalState.machine, Answered, Side.peer] using hi.respConfirmAnswered .I p hp hrole hrcr
+            · simpa [GlobalState.machine, Answered, Side.peer] using hi.respConfirmAnswered .R p hp hrole hrcr
+          netConfirmAnswered := by
+            intro e he pid t ht; simp at he; rcases he with (he | he)
+            · have h := hi.netConfirmAnswered e he pid t ht
+              unfold Answered machineOf at h ⊢
+              by_cases hsrc : e.src = s.I.uuid
+              · simp [hsrc] at h ⊢; exact h
+              · simp [hsrc] at h ⊢; exact h
+            · subst e; simp [env] at ht
+          netCommitAckAnswered := by
+            intro e he pid t ht; simp at he; rcases he with (he | he)
+            · have h := hi.netCommitAckAnswered e he pid t ht
+              unfold Answered machineOf at h ⊢
+              by_cases hsrc : e.src = s.I.uuid
+              · simp [hsrc] at h ⊢; exact h
+              · simp [hsrc] at h ⊢; exact h
+            · subst e; simp [env] at ht
+          snapFacts := by
+            intro sd t copy hsnap; cases sd
+            · simpa [GlobalState.machine, GlobalState.uuidOf, Side.peer, Answered] using hi.snapFacts .I t copy hsnap
+            · simpa [GlobalState.machine, GlobalState.uuidOf, Side.peer, Answered] using hi.snapFacts .R t copy hsnap
+          activesAnswered := by
+            intro sd a ha; cases sd
+            · simpa [GlobalState.machine, Answered] using hi.activesAnswered .I a ha
+            · simpa [GlobalState.machine, Answered] using hi.activesAnswered .R a ha
+          activesAcl := by
+            intro sd a ha; cases sd
+            · simpa [GlobalState.machine, lastAnswer] using hi.activesAcl .I a ha
+            · simpa [GlobalState.machine, lastAnswer] using hi.activesAcl .R a ha
+          noResidue := by
+            intro sd t hlog; cases sd
+            · simpa [GlobalState.machine] using hi.noResidue .I t hlog
+            · simpa [GlobalState.machine] using hi.noResidue .R t hlog
+        }
+      · simp [GlobalState.updateMachine, GlobalState.machine, Side.peer]
+        let env : Envelope := { src := s.R.uuid, dst := s.I.uuid, msg := .start pairingId initiatorNonce s.R.uuid }
+        refine {
+          uuidNe := by simpa using hi.uuidNe
+          netUuids := by
+            intro e he; simp at he; rcases he with (he | he)
+            · simpa using hi.netUuids e he
+            · subst e; exact ⟨by simp [env, GlobalState.machine], by simp [env, GlobalState.machine, GlobalState.peerUuidOf, Side.peer], by
+                simp [env, GlobalState.machine, GlobalState.peerUuidOf, Side.peer, hi.uuidNe, Ne.symm hi.uuidNe]⟩
+          msgConsistent := by
+            intro e he; simp at he; rcases he with (he | he)
+            · simpa using hi.msgConsistent e he
+            · subst e; simp [env, MsgConsistent]
+          tReqDst := by
+            intro e he pid t ht; simp at he; rcases he with (he | he)
+            · simpa using hi.tReqDst e he pid t ht
+            · subst e; simp [env] at ht
+          tCommitDst := by
+            intro e he pid t ht; simp at he; rcases he with (he | he)
+            · simpa using hi.tCommitDst e he pid t ht
+            · subst e; simp [env] at ht
+          pendPidDistinct := by
+            intro sd; cases sd
+            · simpa [GlobalState.machine] using hi.pendPidDistinct .I
+            · simpa [GlobalState.machine] using hi.pendPidDistinct .R
+          activePeerDistinct := by
+            intro sd; cases sd
+            · simpa [GlobalState.machine] using hi.activePeerDistinct .I
+            · simpa [GlobalState.machine] using hi.activePeerDistinct .R
+          activeNoPending := by
+            intro sd a ha p hp; cases sd
+            · simpa [GlobalState.machine] using hi.activeNoPending .I a ha p hp
+            · simpa [GlobalState.machine] using hi.activeNoPending .R a ha p hp
+          pendingInIndex := by
+            intro sd p hp; cases sd
+            · simpa [GlobalState.machine, inIndex] using hi.pendingInIndex .I p hp
+            · simpa [GlobalState.machine, inIndex] using hi.pendingInIndex .R p hp
+          activeInIndex := by
+            intro sd a ha; cases sd
+            · simpa [GlobalState.machine, inIndex] using hi.activeInIndex .I a ha
+            · simpa [GlobalState.machine, inIndex] using hi.activeInIndex .R a ha
+          logInIndex := by
+            intro sd; cases sd
+            · simpa [GlobalState.machine, inIndex] using hi.logInIndex .I
+            · simpa [GlobalState.machine, inIndex] using hi.logInIndex .R
+          roleUuid := by
+            intro sd p hp; cases sd
+            · simpa [GlobalState.machine, GlobalState.uuidOf, RoleUuid, Side.peer] using hi.roleUuid .I p hp
+            · simpa [GlobalState.machine, GlobalState.uuidOf, RoleUuid, Side.peer] using hi.roleUuid .R p hp
+          acceptedLatest := by
+            intro sd p hp g hacc; cases sd
+            · simpa [GlobalState.machine, lastAnswer] using hi.acceptedLatest .I p hp g hacc
+            · simpa [GlobalState.machine, lastAnswer] using hi.acceptedLatest .R p hp g hacc
+          respConfirmAnswered := by
+            intro sd p hp hrole hrcr; cases sd
+            · simpa [GlobalState.machine, Answered, Side.peer] using hi.respConfirmAnswered .I p hp hrole hrcr
+            · simpa [GlobalState.machine, Answered, Side.peer] using hi.respConfirmAnswered .R p hp hrole hrcr
+          netConfirmAnswered := by
+            intro e he pid t ht; simp at he; rcases he with (he | he)
+            · have h := hi.netConfirmAnswered e he pid t ht
+              unfold Answered machineOf at h ⊢
+              by_cases hsrc : e.src = s.I.uuid
+              · simp [hsrc] at h ⊢; exact h
+              · simp [hsrc] at h ⊢; exact h
+            · subst e; simp [env] at ht
+          netCommitAckAnswered := by
+            intro e he pid t ht; simp at he; rcases he with (he | he)
+            · have h := hi.netCommitAckAnswered e he pid t ht
+              unfold Answered machineOf at h ⊢
+              by_cases hsrc : e.src = s.I.uuid
+              · simp [hsrc] at h ⊢; exact h
+              · simp [hsrc] at h ⊢; exact h
+            · subst e; simp [env] at ht
+          snapFacts := by
+            intro sd t copy hsnap; cases sd
+            · simpa [GlobalState.machine, GlobalState.uuidOf, Side.peer, Answered] using hi.snapFacts .I t copy hsnap
+            · simpa [GlobalState.machine, GlobalState.uuidOf, Side.peer, Answered] using hi.snapFacts .R t copy hsnap
+          activesAnswered := by
+            intro sd a ha; cases sd
+            · simpa [GlobalState.machine, Answered] using hi.activesAnswered .I a ha
+            · simpa [GlobalState.machine, Answered] using hi.activesAnswered .R a ha
+          activesAcl := by
+            intro sd a ha; cases sd
+            · simpa [GlobalState.machine, lastAnswer] using hi.activesAcl .I a ha
+            · simpa [GlobalState.machine, lastAnswer] using hi.activesAcl .R a ha
+          noResidue := by
+            intro sd t hlog; cases sd
+            · simpa [GlobalState.machine] using hi.noResidue .I t hlog
+            · simpa [GlobalState.machine] using hi.noResidue .R t hlog
+        }
+
 end Proofs
